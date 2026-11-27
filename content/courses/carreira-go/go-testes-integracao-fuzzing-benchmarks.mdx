@@ -1,0 +1,524 @@
+---
+title: "Go: Testes de integração com banco, fuzzing e benchmarks"
+kind: lesson
+---
+
+Os testes do capítulo anterior provam que os handlers tomam as decisões certas, mas param na fronteira do banco: o `querierFalso` devolve o que você mandou devolver. Se a query `PostsDoUsuario` esquecer o filtro por usuário, se a migração 004 perder o `UNIQUE` ou se `ExcluirInscricao` apagar a inscrição de outra pessoa, a suíte inteira continua verde. Esse tipo de defeito só aparece rodando o SQL de verdade, contra o mesmo PostgreSQL de produção, com as mesmas migrações. E há duas perguntas que nenhum teste de exemplo responde: o que acontece quando o parse do RSS recebe lixo que ninguém imaginou, e quanto custa cada chamada quando o scraper processa milhares de itens por minuto.
+
+Aqui o `agregador` ganha as três ferramentas que completam a suíte. Testes de integração sobem um PostgreSQL 17 num container com o testcontainers-go, aplicam as migrações com o goose e exercitam as queries geradas pelo sqlc, isolados dos testes rápidos por uma build tag. O fuzzing nativo do Go bombardeia `parsearRSS` (e, por tabela, `parsearData`) com entradas mutadas. E benchmarks com `b.Loop()` medem o parse e mostram, com números, quanto custa a lista de layouts de data.
+
+**Você vai aprender:**
+
+- Subir um PostgreSQL descartável por execução de testes com testcontainers-go e aplicar as migrações com goose
+- Separar testes lentos com a build tag `integration` e organizar o setup com `TestMain`
+- Isolar cada teste numa transação revertida no fim
+- Escrever alvos de fuzzing, interpretar uma falha e transformá-la em teste de regressão
+- Medir com benchmarks usando `b.Loop()`, `-benchmem` e comparar resultados com benchstat
+
+## Por que um banco de verdade
+
+Duas alternativas parecem mais baratas e saem caras. Um banco em memória diferente (SQLite) não entende `UUID`, `NULLS FIRST`, `ON DELETE CASCADE` com o mesmo comportamento nem os códigos de erro do PostgreSQL; você testaria outro sistema. Um PostgreSQL compartilhado na máquina de cada pessoa acumula dados de execuções anteriores, depende de quem instalou o quê e não existe no CI.
+
+O testcontainers-go resolve com um container novo por execução: a mesma imagem que você usa em produção, criada no começo dos testes e destruída no fim, numa porta aleatória. O único requisito é ter Docker (ou outro runtime compatível) rodando.
+
+```bash
+go get github.com/testcontainers/testcontainers-go
+go get github.com/testcontainers/testcontainers-go/modules/postgres
+go get github.com/pressly/goose/v3
+```
+
+## Build tag: testes lentos só quando pedidos
+
+Subir o container leva alguns segundos. Os testes de unidade rodam em milissegundos e devem continuar assim, porque são os que você executa a cada mudança. A **build tag** no topo do arquivo o exclui da compilação, a menos que a tag seja informada:
+
+```go
+//go:build integration
+
+package main
+```
+
+```bash
+go test ./...                     # só os testes rápidos
+go test -tags=integration ./...   # rápidos + integração (precisa de Docker)
+```
+
+A linha `//go:build` precisa vir antes do `package` e ser seguida de uma linha em branco. Com a tag ativa, todos os testes do pacote rodam juntos, inclusive os de unidade.
+
+## TestMain: um container para o pacote inteiro
+
+`TestMain` é uma função especial: se existir, o `go test` a chama no lugar de rodar os testes diretamente, e ela decide o que fazer antes e depois de `m.Run()`. É o lugar para setup caro e compartilhado:
+
+```go
+// integracao_test.go
+//go:build integration
+
+package main
+
+import (
+	"context"
+	"database/sql"
+	"log"
+	"os"
+	"testing"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+)
+
+var bancoTeste *sql.DB
+
+func TestMain(m *testing.M) {
+	os.Exit(executarComBanco(m))
+}
+
+// executarComBanco existe para que os defers rodem antes do os.Exit.
+func executarComBanco(m *testing.M) int {
+	ctx := context.Background()
+
+	ctr, err := postgres.Run(ctx, "postgres:17-alpine",
+		postgres.WithDatabase("agregador"),
+		postgres.WithUsername("agregador"),
+		postgres.WithPassword("agregador"),
+		postgres.BasicWaitStrategies(),
+	)
+	if err != nil {
+		log.Printf("subindo o PostgreSQL: %v", err)
+		return 1
+	}
+	defer func() {
+		if err := testcontainers.TerminateContainer(ctr); err != nil {
+			log.Printf("encerrando o container: %v", err)
+		}
+	}()
+
+	dsn, err := ctr.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		log.Printf("obtendo a string de conexão: %v", err)
+		return 1
+	}
+
+	bancoTeste, err = sql.Open("pgx", dsn)
+	if err != nil {
+		log.Printf("abrindo o banco: %v", err)
+		return 1
+	}
+	defer bancoTeste.Close()
+
+	if err := goose.SetDialect("postgres"); err != nil {
+		log.Printf("goose: %v", err)
+		return 1
+	}
+	if err := goose.Up(bancoTeste, "sql/schema"); err != nil {
+		log.Printf("aplicando migrações: %v", err)
+		return 1
+	}
+
+	return m.Run()
+}
+```
+
+`postgres.BasicWaitStrategies()` espera o PostgreSQL de fato aceitar conexões (ele reinicia uma vez durante a inicialização da imagem), em vez de só esperar o container existir. Sem isso, o primeiro teste falharia de vez em quando com "connection refused", o tipo de teste instável que destrói a confiança na suíte.
+
+`goose.Up` aplica as mesmas seis migrações de `sql/schema`, na ordem. Isso testa as migrações de graça: se a 006 tiver um erro de sintaxe, nenhum teste de integração roda. O caminho é relativo porque o `go test` executa com o diretório do pacote como diretório de trabalho.
+
+O padrão `os.Exit(executarComBanco(m))` existe porque `os.Exit` encerra o processo sem rodar `defer`s. Com a lógica numa função separada, os `defer`s dela rodam antes, e o container é destruído.
+
+## Uma transação por teste
+
+Testes que compartilham um banco interferem uns nos outros: o usuário criado por um aparece na listagem do outro. Truncar as tabelas entre testes funciona, mas obriga a rodar tudo em sequência. Uma técnica melhor é rodar cada teste dentro de uma transação e desfazê-la no fim. O sqlc ajuda: `database.New` aceita qualquer `DBTX`, e uma `*sql.Tx` serve.
+
+```go
+// integracao_test.go (continuação)
+func queriesIsoladas(t *testing.T) *database.Queries {
+	t.Helper()
+	tx, err := bancoTeste.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("iniciando transação: %v", err)
+	}
+	t.Cleanup(func() {
+		// O erro é ignorado de propósito: a transação pode já ter
+		// sido abortada pelo próprio teste, e o objetivo é só descartá-la.
+		_ = tx.Rollback()
+	})
+	return database.New(tx)
+}
+
+func criarUsuario(t *testing.T, q *database.Queries, nome string) database.Usuario {
+	t.Helper()
+	agora := time.Now().UTC()
+	u, err := q.CriarUsuario(t.Context(), database.CriarUsuarioParams{
+		ID: uuid.New(), CriadoEm: agora, AtualizadoEm: agora, Nome: nome,
+	})
+	if err != nil {
+		t.Fatalf("criando usuário: %v", err)
+	}
+	return u
+}
+
+func criarFeed(t *testing.T, q *database.Queries, dono database.Usuario, url string) database.Feed {
+	t.Helper()
+	agora := time.Now().UTC()
+	f, err := q.CriarFeed(t.Context(), database.CriarFeedParams{
+		ID: uuid.New(), CriadoEm: agora, AtualizadoEm: agora,
+		Nome: url, Url: url, UsuarioID: dono.ID,
+	})
+	if err != nil {
+		t.Fatalf("criando feed: %v", err)
+	}
+	return f
+}
+```
+
+Acrescente `time`, `github.com/google/uuid` e `github.com/seu-usuario/agregador/internal/database` aos imports. `t.Helper()` faz as falhas apontarem a linha do teste que chamou o helper, e não a linha dentro dele. `t.Context()` (Go 1.24) devolve um contexto cancelado quando o teste termina. `t.Cleanup` registra o rollback para depois do teste, mesmo que ele falhe no meio.
+
+Como cada teste vê só a própria transação, todos podem rodar em paralelo, e o banco termina vazio.
+
+<Callout type="warning" title="Um erro aborta a transação inteira">
+No PostgreSQL, depois que um comando falha dentro de uma transação (uma violação de `UNIQUE`, por exemplo), todos os comandos seguintes falham com "current transaction is aborted" até o rollback. Num teste que provoca um erro de propósito, faça a verificação desse erro por último, ou use um `SAVEPOINT` antes do comando que vai falhar. E lembre que `NOW()` dentro de uma transação devolve sempre o horário de início dela.
+</Callout>
+
+## Testando o SQL de verdade
+
+```go
+// integracao_test.go (continuação)
+func TestCriarUsuarioGeraChaveAPI(t *testing.T) {
+	t.Parallel()
+	q := queriesIsoladas(t)
+
+	ana := criarUsuario(t, q, "Ana")
+	rui := criarUsuario(t, q, "Rui")
+
+	if len(ana.ChaveApi) != 64 {
+		t.Errorf("chave com %d caracteres, queria 64", len(ana.ChaveApi))
+	}
+	if ana.ChaveApi == rui.ChaveApi {
+		t.Error("dois usuários receberam a mesma chave")
+	}
+
+	achado, err := q.ObterUsuarioPorChaveAPI(t.Context(), ana.ChaveApi)
+	if err != nil || achado.ID != ana.ID {
+		t.Fatalf("ObterUsuarioPorChaveAPI = %v, %v; queria a Ana", achado.ID, err)
+	}
+	if _, err := q.ObterUsuarioPorChaveAPI(t.Context(), "inexistente"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("chave inexistente: erro = %v, queria sql.ErrNoRows", err)
+	}
+}
+
+func TestExcluirInscricaoDeOutroUsuarioNaoApaga(t *testing.T) {
+	t.Parallel()
+	q := queriesIsoladas(t)
+
+	ana := criarUsuario(t, q, "Ana")
+	rui := criarUsuario(t, q, "Rui")
+	feed := criarFeed(t, q, ana, "https://exemplo.com/rss")
+
+	agora := time.Now().UTC()
+	inscricao, err := q.CriarInscricao(t.Context(), database.CriarInscricaoParams{
+		ID: uuid.New(), CriadoEm: agora, AtualizadoEm: agora, UsuarioID: rui.ID, FeedID: feed.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Ana tenta apagar a inscrição do Rui.
+	err = q.ExcluirInscricao(t.Context(), database.ExcluirInscricaoParams{ID: inscricao.ID, UsuarioID: ana.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restantes, err := q.ListarInscricoesDoUsuario(t.Context(), rui.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restantes) != 1 {
+		t.Errorf("Rui ficou com %d inscrições, queria 1", len(restantes))
+	}
+}
+```
+
+O segundo teste é o mesmo cenário de segurança do capítulo anterior, agora provado no lugar em que a regra de fato mora: a cláusula `WHERE` da query. Os dois testes se complementam. O de unidade garante que o handler manda o usuário autenticado, e este garante que o SQL respeita o que recebeu.
+
+Os testes mais valiosos de integração são os da consulta mais complexa:
+
+```go
+func TestPostsDoUsuarioSoTrazFeedsSeguidosEmOrdem(t *testing.T) {
+	t.Parallel()
+	q := queriesIsoladas(t)
+
+	ana := criarUsuario(t, q, "Ana")
+	seguido := criarFeed(t, q, ana, "https://seguido.exemplo/rss")
+	ignorado := criarFeed(t, q, ana, "https://ignorado.exemplo/rss")
+
+	agora := time.Now().UTC()
+	if _, err := q.CriarInscricao(t.Context(), database.CriarInscricaoParams{
+		ID: uuid.New(), CriadoEm: agora, AtualizadoEm: agora, UsuarioID: ana.ID, FeedID: seguido.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	for i := range 3 {
+		for _, f := range []database.Feed{seguido, ignorado} {
+			_, err := q.CriarPost(t.Context(), database.CriarPostParams{
+				ID: uuid.New(), CriadoEm: agora, AtualizadoEm: agora,
+				Titulo:      fmt.Sprintf("post %d", i),
+				PublicadoEm: base.Add(time.Duration(i) * time.Hour),
+				Url:         fmt.Sprintf("%s/%d", f.Url, i),
+				FeedID:      f.ID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	posts, err := q.PostsDoUsuario(t.Context(), database.PostsDoUsuarioParams{UsuarioID: ana.ID, Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(posts) != 2 {
+		t.Fatalf("%d posts, queria 2 (limite)", len(posts))
+	}
+	for _, p := range posts {
+		if p.FeedID != seguido.ID {
+			t.Errorf("post %q de um feed não seguido", p.Titulo)
+		}
+	}
+	if !posts[0].PublicadoEm.After(posts[1].PublicadoEm) {
+		t.Error("posts fora da ordem decrescente de publicação")
+	}
+}
+
+func TestCriarPostDuplicadoViolaUnique(t *testing.T) {
+	t.Parallel()
+	q := queriesIsoladas(t)
+	ana := criarUsuario(t, q, "Ana")
+	feed := criarFeed(t, q, ana, "https://exemplo.com/rss")
+
+	agora := time.Now().UTC()
+	params := database.CriarPostParams{
+		ID: uuid.New(), CriadoEm: agora, AtualizadoEm: agora, Titulo: "repetido",
+		PublicadoEm: agora, Url: "https://exemplo.com/post", FeedID: feed.ID,
+	}
+	if _, err := q.CriarPost(t.Context(), params); err != nil {
+		t.Fatal(err)
+	}
+	params.ID = uuid.New()
+	_, err := q.CriarPost(t.Context(), params) // último comando: a transação aborta aqui
+
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		t.Fatalf("erro = %v, queria violação de unicidade (23505)", err)
+	}
+}
+```
+
+Os imports completos do arquivo incluem ainda `errors`, `fmt` e `github.com/jackc/pgx/v5/pgconn`. O último teste documenta um contrato de que o scraper depende: post repetido falha com o código SQLSTATE `23505`. O capítulo de erros avançados usa exatamente esse código para trocar a comparação de texto por `errors.As`.
+
+`for i := range 3` é o laço sobre inteiros do Go 1.22: `i` vai de 0 a 2.
+
+## Fuzzing: entradas que você não imaginaria
+
+Testes de exemplo verificam os casos em que você pensou. O fuzzing gera os outros: parte de entradas-semente, aplica mutações (inverte bytes, corta, duplica trechos, insere valores estranhos) e executa a função milhares de vezes por segundo, guiado pela cobertura de código, procurando um pânico ou uma propriedade violada. Para um parser que recebe bytes de qualquer servidor da internet, é a ferramenta certa.
+
+```go
+// rss_fuzz_test.go
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func FuzzParsearRSS(f *testing.F) {
+	semente, err := os.ReadFile(filepath.Join("testdata", "feed.xml"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(semente)
+	f.Add([]byte("<rss><channel></channel></rss>"))
+	f.Add([]byte(""))
+
+	f.Fuzz(func(t *testing.T, dados []byte) {
+		feed, err := parsearRSS(dados)
+		if err != nil {
+			if len(feed.Channel.Item) != 0 {
+				t.Errorf("devolveu erro e itens ao mesmo tempo")
+			}
+			return
+		}
+		for _, item := range feed.Channel.Item {
+			if data, err := parsearData(item.PubDate); err == nil && data.Location() != time.UTC {
+				t.Errorf("parsearData(%q) não devolveu UTC", item.PubDate)
+			}
+		}
+	})
+}
+```
+
+O alvo de fuzzing não sabe a resposta certa para uma entrada aleatória, então não compara com um valor esperado. Ele verifica **propriedades** que valem para qualquer entrada: não entrar em pânico (implícito), não devolver erro e dados ao mesmo tempo, sempre devolver UTC. Encontrar boas propriedades é a parte difícil; outras clássicas são "codificar e decodificar devolve o original" e "a versão otimizada concorda com a versão simples".
+
+```bash
+go test -run='^$' -fuzz=FuzzParsearRSS -fuzztime=60s .
+# fuzz: elapsed: 3s, execs: 48210 (16066/sec), new interesting: 37 (total: 40)
+# ...
+# PASS
+```
+
+O `-run='^$'` evita rodar os testes comuns antes. O fuzzing roda um alvo por vez e num pacote por vez, e sem `-fuzztime` continua até falhar ou você interromper.
+
+Quando encontra uma falha, o Go grava a entrada que a provocou em `testdata/fuzz/FuzzParsearRSS/<hash>` e mostra o comando para reproduzi-la. Daí em diante, esse arquivo faz parte do corpus de sementes, e um `go test` comum (sem `-fuzz`) roda o alvo com todas as sementes: a falha encontrada vira teste de regressão automaticamente. Versione a pasta `testdata/fuzz`.
+
+<Callout type="tip" title="encoding/xml e entradas hostis">
+O `encoding/xml` não expande entidades externas nem entidades definidas em DTD, então ataques clássicos de XML como XXE e "billion laughs" não funcionam contra ele. O risco que sobra é de recurso: um documento enorme ou muito aninhado consome memória e CPU. Por isso o `io.LimitReader` em `urlParaFeed` continua necessário, e o fuzzing com `-fuzztime` longo de vez em quando revela casos lentos, que aparecem como execuções que estouram o tempo.
+</Callout>
+
+## Benchmarks com b.Loop
+
+Um benchmark é uma função `BenchmarkXxx(b *testing.B)` que repete uma operação até ter uma medida estável. Desde o Go 1.24, a forma recomendada é `for b.Loop()`:
+
+```go
+// rss_bench_test.go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func feedSintetico(itens int) []byte {
+	var sb strings.Builder
+	sb.WriteString(`<rss version="2.0"><channel><title>Sintético</title>`)
+	for i := range itens {
+		fmt.Fprintf(&sb, `<item><title>Post %d</title><link>https://exemplo.com/%d</link>`+
+			`<description>Descrição do post %d</description>`+
+			`<pubDate>Mon, 23 Nov 2026 14:05:00 +0000</pubDate></item>`, i, i, i)
+	}
+	sb.WriteString(`</channel></rss>`)
+	return []byte(sb.String())
+}
+
+func BenchmarkParsearRSS(b *testing.B) {
+	dados := feedSintetico(500) // setup: fora da medição
+	b.SetBytes(int64(len(dados)))
+	b.ReportAllocs()
+
+	for b.Loop() {
+		if _, err := parsearRSS(dados); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkParsearData(b *testing.B) {
+	entradas := map[string]string{
+		"RFC1123Z": "Mon, 23 Nov 2026 14:05:00 +0000", // primeiro layout da lista
+		"RFC3339":   "2026-11-23T14:05:00Z",            // último layout da lista
+		"invalida": "ontem à tarde",                   // tenta todos e falha
+	}
+	for nome, texto := range entradas {
+		b.Run(nome, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				// O erro é esperado no caso inválido; só o custo importa aqui.
+				_, _ = parsearData(texto)
+			}
+		})
+	}
+}
+```
+
+`b.Loop()` resolve três problemas da forma antiga `for i := 0; i < b.N; i++`. O cronômetro só começa na primeira chamada, então o setup acima dele (gerar o feed sintético) não entra na medida, sem precisar de `b.ResetTimer()`. O corpo roda uma vez por execução da função de benchmark, em vez de a função inteira ser chamada várias vezes com `b.N` crescente. E o compilador não elimina as chamadas dentro do laço, mesmo que o resultado seja descartado, o que antes exigia atribuir a uma variável global.
+
+```bash
+go test -run='^$' -bench=. -benchmem .
+# BenchmarkParsearRSS-8              1179   1012345 ns/op   118.52 MB/s   412345 B/op   7521 allocs/op
+# BenchmarkParsearData/RFC1123Z-8   7845123     152 ns/op        0 B/op       0 allocs/op
+# BenchmarkParsearData/RFC3339-8    1203456     987 ns/op      464 B/op       8 allocs/op
+# BenchmarkParsearData/invalida-8    998765    1204 ns/op      560 B/op       9 allocs/op
+```
+
+Os números variam por máquina; o que importa é a proporção. Cada layout que falha antes de acertar custa uma tentativa de parse e um erro alocado, então uma data no último formato da lista sai várias vezes mais cara que uma no primeiro. Com isso em mãos, você pode ordenar `layoutsData` pelos formatos mais frequentes nos seus feeds, ou guardar por feed o último layout que funcionou. O sufixo `-8` é o `GOMAXPROCS` usado, que desde o Go 1.25 respeita o limite de CPU do container.
+
+Uma medida isolada engana: ruído do sistema, aquecimento de cache e escalonamento mudam os resultados em alguns por cento. Para comparar uma mudança, rode várias vezes antes e depois e deixe o benchstat fazer a estatística:
+
+```bash
+go install golang.org/x/perf/cmd/benchstat@latest
+
+go test -run='^$' -bench=ParsearData -count=10 . > antes.txt
+# ... reordene layoutsData ...
+go test -run='^$' -bench=ParsearData -count=10 . > depois.txt
+benchstat antes.txt depois.txt
+#                        │ antes.txt │ depois.txt │
+#                        │  sec/op   │  sec/op     vs base
+# ParsearData/RFC3339-8     987n ± 2%   161n ± 1%  -83.69% (p=0.000 n=10)
+```
+
+O benchstat só declara diferença quando ela é estatisticamente significativa (o `p` baixo); caso contrário mostra `~`. Otimizações que não passam por esse filtro costumam ser ruído.
+
+<Callout type="warning" title="Benchmark não é perfil">
+Um benchmark diz quanto custa uma função; não diz se ela importa. O parse de data pode ficar 80% mais rápido e o scraper não mudar nada, porque passa 99% do tempo esperando a rede. Meça o sistema antes (o capítulo de pprof do Nível 3 mostra como) e use benchmarks para validar a otimização do trecho que o perfil apontou.
+</Callout>
+
+## A suíte completa
+
+```bash
+go vet ./...
+go test -race ./...                          # unidade: segundos
+go test -race -tags=integration ./...        # + integração: precisa de Docker
+go test -run='^$' -fuzz=FuzzParsearRSS -fuzztime=30s .
+go test -run='^$' -bench=. -benchmem .
+```
+
+As duas primeiras linhas rodam a cada mudança. A terceira roda antes de abrir um pull request e no CI (os runners Linux do GitHub Actions já têm Docker). Fuzzing e benchmarks rodam sob demanda, ou numa tarefa agendada, porque não têm um ponto natural de término.
+
+## O que esta versão ainda não faz
+
+A suíte cobre handlers, SQL, parse e desempenho, mas o código testado ainda ignora o tempo: handlers e scraper usam `context.Background()` ou nem olham o contexto, o `http.Server` só tem o `ReadHeaderTimeout` e um Ctrl+C corta requisições e downloads pela metade. O próximo capítulo propaga o `context` da requisição até o banco, configura todos os timeouts do servidor, faz o scraper parar pelo contexto e implementa o desligamento gracioso com `signal.NotifyContext` e `Shutdown`, com estes testes garantindo que nada quebrou no caminho.
+
+## Na entrevista
+
+**Qual a diferença entre teste de unidade e de integração?** O de unidade isola um componente e substitui as dependências (o banco vira um fake); é rápido e aponta a falha com precisão. O de integração exercita o componente com as dependências reais, pegando erros de SQL, migração e configuração que os fakes escondem.
+
+**Por que usar testcontainers em vez de um banco compartilhado?** Porque cada execução começa de um estado limpo e conhecido, com a mesma versão de produção, em qualquer máquina e no CI, sem instalação manual. O custo são alguns segundos de inicialização e a dependência do Docker.
+
+**Como isolar testes que usam o mesmo banco?** Com uma transação por teste desfeita no fim, com dados únicos por teste ou truncando as tabelas entre testes (o que impede paralelismo). A transação é a mais rápida, com a ressalva de que erros abortam a transação no PostgreSQL.
+
+**O que o fuzzing encontra que testes de exemplo não encontram?** Entradas que ninguém pensou em escrever: bytes inválidos, estruturas truncadas, limites numéricos. Ele verifica propriedades gerais, como ausência de pânico, e cada falha encontrada vira uma semente de regressão em `testdata/fuzz`.
+
+**O que muda com `b.Loop()` nos benchmarks?** O setup antes do laço fica fora da medida automaticamente, a função de benchmark roda uma vez só e o compilador não elimina as chamadas do corpo. Substitui o laço com `b.N` e o `b.ResetTimer()`.
+
+## Pratique
+
+1. Escreva `integracao_test.go` com o `TestMain` e os testes deste capítulo e rode `go test -tags=integration -v ./...`. Quebre de propósito o `WHERE` de `PostsDoUsuario` e veja qual teste falha.
+2. Acrescente um teste de integração para `ProximosFeedsParaBuscar`: crie três feeds, marque um com `MarcarFeedBuscado` e verifique que ele não está entre os dois primeiros devolvidos.
+3. Escreva um teste de integração para `PostsDoUsuarioAntesDe` que percorre todas as páginas com cursor e confirma que nenhum post se repete nem falta.
+4. Escreva `FuzzParsearData`, com sementes nos formatos de `layoutsData` e a propriedade de sempre devolver UTC, e rode-o por alguns minutos. Se nada falhar, introduza um bug (por exemplo, esqueça o `.UTC()` num dos caminhos), rode de novo, observe o arquivo criado em `testdata/fuzz` e confirme que `go test` comum passa a falhar.
+5. Reordene `layoutsData` e meça com benchstat, em dez execuções, o efeito sobre as três entradas de `BenchmarkParsearData`. Registre se a mudança vale a pena considerando a distribuição real de formatos nos seus feeds.
+
+<Quiz question="Para que serve a linha //go:build integration no topo do arquivo de testes?" options={["Marca o arquivo para rodar só no CI","Faz o go test subir o Docker automaticamente","Exclui o arquivo da compilação, a menos que a tag seja passada com -tags=integration","Faz os testes do arquivo rodarem em paralelo"]} answer={2} explanation="Build tags controlam quais arquivos entram na compilação. Sem -tags=integration, os testes lentos nem são compilados, e go test ./... continua rápido." />
+
+<Quiz question="Por que TestMain chama os.Exit(executarComBanco(m)) em vez de colocar tudo dentro de TestMain com defer?" options={["Porque os.Exit não executa defers, e o container precisa ser destruído antes de o processo sair","Porque TestMain não pode ter defer","Porque m.Run só funciona dentro de outra função","Para os testes rodarem em paralelo"]} answer={0} explanation="os.Exit encerra o processo imediatamente. Com a lógica numa função separada, os defers dela (fechar o banco, destruir o container) rodam antes do Exit." />
+
+<Quiz question="Um alvo de fuzzing recebe uma entrada aleatória. O que ele deve verificar?" options={["Que a saída é igual a um valor esperado fixo","Propriedades que valem para qualquer entrada, como não entrar em pânico ou sempre devolver UTC","Que a função roda em menos de um milissegundo","Que a entrada é um XML válido"]} answer={1} explanation="Para entradas geradas não há resposta conhecida. O fuzzing procura violações de invariantes, e o pânico é a mais básica delas." />
+
+## Base no CodeForge
+
+- [Go: Testes table-driven, subtestes e httptest](/learn/carreira-go/go-testes-table-driven-httptest): os testes de unidade e o `querierFalso` que estes complementam.
+- [Go: context, timeouts, cancelamento e graceful shutdown](/learn/carreira-go/go-context-timeouts-graceful-shutdown): o próximo capítulo, que estes testes protegem.
+- [Transações e ACID](/learn/sql/transacoes-e-acid): o mecanismo por trás do isolamento por transação.
+- [Containers, namespaces e cgroups](/learn/sistemas-operacionais/containers-namespaces-cgroups): o que o testcontainers está subindo por baixo.
+- [CI/CD](/learn/system-design/ci-cd): onde a suíte de integração roda a cada pull request.
+
+## Referências
+
+- [Tutorial oficial de fuzzing em Go](https://go.dev/doc/tutorial/fuzz)
+- [Pacote testing: B.Loop e benchmarks](https://pkg.go.dev/testing#B.Loop)
+- [testcontainers-go: módulo Postgres](https://golang.testcontainers.org/modules/postgres/)
+- [goose: uso como biblioteca](https://pkg.go.dev/github.com/pressly/goose/v3)
+- [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat)

@@ -1,0 +1,354 @@
+---
+title: "Integração Contínua com Go: lint, testes e build no GitHub Actions"
+kind: lesson
+---
+
+Os testes que você escreveu no Nível 2 só protegem o projeto se alguém os rodar. Na prática, "alguém" esquece: o pull request chega com um `go test` que ninguém executou, uma condição de corrida que só o `-race` acharia, uma dependência com vulnerabilidade conhecida. A integração contínua tira essa responsabilidade das pessoas e coloca numa máquina que roda as mesmas verificações, do mesmo jeito, em todo push, e bloqueia o merge quando alguma falha.
+
+O `agregador` ganha um workflow do GitHub Actions com cinco jobs: lint com `golangci-lint`, testes unitários com o detector de corrida, testes de integração com testcontainers, `govulncheck` e, só depois que tudo passa na `main`, build e publicação das imagens do capítulo anterior no GitHub Container Registry (GHCR). Ao fim, a `main` passa a ser protegida: nada entra sem os checks verdes.
+
+**Você vai aprender:**
+
+- Estruturar um workflow do GitHub Actions com jobs paralelos, dependências e permissões mínimas
+- Configurar o `golangci-lint` v2 com linters que pegam bugs reais de Go
+- Rodar `go test -race` e os testes de integração com Docker no runner
+- Verificar código gerado (`go mod tidy`, sqlc) e vulnerabilidades com `govulncheck`
+- Gerar e publicar imagens no GHCR com tags por commit e por versão
+
+## O que a CI precisa garantir
+
+Antes do YAML, a lista do que queremos provar a cada push, da verificação mais barata para a mais cara:
+
+1. **O código compila e está formatado.** `gofmt` e `goimports` não são estética: diffs limpos tornam a revisão possível.
+2. **O código gerado está em dia.** Se alguém editou uma query e esqueceu de rodar `sqlc generate`, ou adicionou um import sem `go mod tidy`, a CI aponta.
+3. **Os linters não encontram problemas.** `go vet` pega erros que compilam, como `Printf` com argumentos trocados; o `golangci-lint` agrega dezenas de analisadores.
+4. **Os testes passam com `-race`.** O scraper é concorrente; uma corrida de dados é um bug que os testes comuns não mostram.
+5. **Os testes de integração passam contra um PostgreSQL real.**
+6. **Nenhuma dependência tem vulnerabilidade alcançável.**
+7. **A imagem é gerada**, e na `main` é publicada.
+
+Jobs independentes rodam em paralelo; o de imagem depende de todos. Um PR típico recebe o resultado em poucos minutos.
+
+## O workflow
+
+```yaml
+# .github/workflows/ci.yml
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go mod tidy em dia
+        run: go mod tidy -diff
+      - uses: sqlc-dev/setup-sqlc@v4
+        with:
+          sqlc-version: "1.29.0"
+      - name: código do sqlc em dia
+        run: sqlc diff
+      - name: go vet
+        run: go vet ./...
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.4
+
+  testes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: testes unitários
+        run: go test -race -shuffle=on -coverprofile=coverage.out ./...
+      - name: cobertura
+        run: go tool cover -func=coverage.out | tail -n 1
+
+  integracao:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: testes de integração
+        run: go test -race -tags=integration -count=1 ./...
+
+  vulnerabilidades:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: golang/govulncheck-action@v1
+        with:
+          go-version-file: go.mod
+          go-package: ./...
+
+  imagem:
+    needs: [lint, testes, integracao, vulnerabilidades]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        servico: [api, scraper, migrar]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}/${{ matrix.servico }}
+          tags: |
+            type=sha
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            SERVICO=${{ matrix.servico }}
+            VERSAO=${{ github.ref_name }}-${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.servico }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.servico }}
+```
+
+Vale percorrer as decisões que não são óbvias.
+
+**Gatilhos.** `pull_request` roda em todo PR; `push` na `main` roda depois do merge (o código combinado pode quebrar mesmo que os dois PRs passassem sozinhos); tags `v*` geram as imagens versionadas. O job `imagem` tem `if: github.event_name == 'push'`, então PRs nunca publicam imagens, o que também impede que um PR de fork empurre algo para o seu registro.
+
+**`concurrency`.** Dois pushes seguidos no mesmo PR cancelam a execução anterior, que já está obsoleta. Na `main`, `cancel-in-progress` fica falso: cada merge precisa da própria imagem.
+
+**`setup-go` com `go-version-file`.** A versão do Go vem do `go.mod`, a mesma fonte de verdade da sua máquina e do Dockerfile. O `setup-go` já guarda em cache os módulos e o cache de build, usando o `go.sum` como chave.
+
+**`go test -race -shuffle=on`.** O `-shuffle` embaralha a ordem dos testes e imprime a semente; testes que só passam numa certa ordem (porque um depende do estado deixado por outro) aparecem cedo. Se falhar, reproduza com `-shuffle=<semente>`.
+
+**Testes de integração com `-count=1`.** O Go guarda em cache resultados de testes cujos arquivos e variáveis de ambiente não mudaram. Um teste que fala com um contêiner depende de algo que o cache não enxerga, e `-count=1` desliga o cache. O runner `ubuntu-latest` já tem Docker, então o testcontainers sobe o PostgreSQL do mesmo jeito que na sua máquina.
+
+<Callout type="warning" title="O -race precisa de cgo">
+O detector de corrida é implementado com ajuda de código C, e `go test -race` com `CGO_ENABLED=0` falha com `-race requires cgo`. Não defina `CGO_ENABLED=0` no `env` do workflow inteiro só porque o Dockerfile usa: o binário de produção é estático, os testes rodam com cgo ligado (o padrão quando há um compilador C, como no runner Ubuntu). O custo do `-race` é real (testes de 2 a 10 vezes mais lentos e mais memória), e por isso ele fica na CI e no seu `go test` local, nunca no binário de produção.
+</Callout>
+
+## golangci-lint v2
+
+O `golangci-lint` roda dezenas de analisadores numa só passada, compartilhando o carregamento dos pacotes. A versão 2 mudou o formato do arquivo de configuração: agora há um campo `version: "2"`, os formatadores ficam numa seção própria, e o conjunto padrão de linters é escolhido com `default`.
+
+```yaml
+# .golangci.yml
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - noctx
+    - rowserrcheck
+    - sqlclosecheck
+    - contextcheck
+    - nilerr
+  settings:
+    gosec:
+      excludes:
+        - G104 # erros não verificados já são cobertos pelo errcheck
+  exclusions:
+    generated: lax
+    rules:
+      - path: _test\.go
+        linters: [gosec]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+```
+
+O conjunto `standard` traz `errcheck`, `govet`, `ineffassign`, `staticcheck` e `unused`. Os que acrescentamos foram escolhidos pelo tipo de bug que o `agregador` já teve chance de cometer:
+
+- **`bodyclose`**: aponta `resp.Body` que nunca é fechado. No scraper, cada body esquecido segura uma conexão e o processo acaba sem descritores de arquivo.
+- **`errorlint`**: aponta `err == sql.ErrNoRows` e type assertions em erros, que quebram quando o erro vem embrulhado com `%w`. O capítulo de erros avançados explicou por que usar `errors.Is` e `errors.As`.
+- **`noctx`**: aponta `http.Get` e `http.NewRequest` sem context, que ignoram o cancelamento do capítulo de context.
+- **`rowserrcheck`** e **`sqlclosecheck`**: `rows.Err()` não verificado e `rows.Close()` esquecido em SQL escrito à mão.
+- **`gosec`**: padrões inseguros, como `math/rand` para tokens ou permissões de arquivo frouxas.
+- **`contextcheck`** e **`nilerr`**: funções que criam um `context.Background()` no meio de uma cadeia que já tinha context, e `return nil` logo depois de testar `err != nil`.
+
+`generated: lax` faz o lint pular arquivos com o cabeçalho `// Code generated ... DO NOT EDIT.`, como os do sqlc e do oapi-codegen. Rode localmente antes de abrir o PR, com a mesma versão da CI:
+
+```bash
+golangci-lint run ./...
+golangci-lint fmt        # aplica gofmt e goimports
+```
+
+<Callout type="tip" title="Fixe a versão das ferramentas">
+`version: latest` no lint parece prático até a manhã em que uma versão nova adiciona um analisador e todos os PRs ficam vermelhos sem ninguém ter mudado código. Fixe as versões do `golangci-lint` e do `sqlc` no workflow e atualize de propósito, num PR próprio. Desde o Go 1.24 dá para registrar ferramentas no próprio `go.mod` com `go get -tool` e rodá-las com `go tool`, o que mantém a versão igual na CI e na máquina de cada pessoa.
+</Callout>
+
+## Código gerado e dependências
+
+Dois passos do job de lint verificam o que não é escrito à mão:
+
+- **`go mod tidy -diff`** (Go 1.23+) não altera nada: imprime o diff que o `tidy` faria e sai com erro se houver diferença. Pega o import novo sem `go get` e a dependência que ficou sobrando.
+- **`sqlc diff`** compara o que está em `internal/database` com o que o `sqlc generate` produziria a partir de `sql/schema` e `sql/queries`. Se alguém editou o código gerado à mão ou esqueceu de gerar, falha.
+
+O mesmo vale para o `oapi-codegen` do capítulo de OpenAPI e, no próximo capítulo, para o `buf generate`: a regra geral é rodar o gerador na CI e falhar com `git diff --exit-code` se algo mudou.
+
+```yaml
+      - name: código do oapi-codegen em dia
+        run: |
+          go generate ./...
+          git diff --exit-code
+```
+
+## govulncheck na CI
+
+O `govulncheck` do capítulo de segurança consulta a base de vulnerabilidades do Go e, diferente de um scanner que só olha o `go.sum`, analisa o grafo de chamadas: só reporta uma vulnerabilidade se o seu código chega de fato à função afetada. Isso reduz o ruído a ponto de ser viável falhar o build por ele.
+
+A action oficial instala o Go e o `govulncheck` e falha se houver vulnerabilidade alcançável. Como novas vulnerabilidades são publicadas todo dia, um código que passou ontem pode falhar hoje sem mudança nenhuma. Por isso vale também um agendamento semanal, que avisa mesmo quando ninguém abre PR:
+
+```yaml
+# .github/workflows/vulnerabilidades.yml
+name: Vulnerabilidades
+
+on:
+  schedule:
+    - cron: "0 9 * * 1" # segundas, 9h UTC
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: golang/govulncheck-action@v1
+        with:
+          go-version-file: go.mod
+          go-package: ./...
+```
+
+E para receber PRs de atualização de dependências, configure o Dependabot nos três ecossistemas do projeto:
+
+```yaml
+# .github/dependabot.yml
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+```
+
+O ecossistema `docker` atualiza as linhas `FROM` do Dockerfile, o que mantém a imagem base com correções de segurança.
+
+## Publicando no GHCR
+
+O job `imagem` roda uma vez por serviço, graças à `matrix`, e usa as actions oficiais do Docker:
+
+- **`docker/login-action`** autentica no `ghcr.io` com o `GITHUB_TOKEN` que o Actions gera para cada execução. Não há senha para guardar; o token expira ao fim do job e só pode escrever pacotes porque o job declarou `packages: write`.
+- **`docker/metadata-action`** calcula as tags: `sha-1a2b3c4` para cada commit, `main` para o último da branch, e `1.4.0` quando o push é da tag `v1.4.0`.
+- **`docker/build-push-action`** gera e envia a imagem, passando `SERVICO` e `VERSAO` como build args. O `cache-from`/`cache-to` com `type=gha` guarda as camadas no cache do Actions, separado por serviço. Os `--mount=type=cache` do Dockerfile não sobrevivem entre execuções da CI, mas a camada do `go mod download` sim.
+
+Depois do primeiro push, as imagens aparecem na aba Packages do repositório como `ghcr.io/seu-usuario/agregador/api`, `.../scraper` e `.../migrar`. Em produção, prefira implantar pela tag `sha-...` ou pela versão: `main` muda a cada merge, e implantar uma tag móvel torna impossível saber o que está rodando e voltar para a versão anterior.
+
+<Callout type="warning" title="Permissões mínimas no GITHUB_TOKEN">
+O `permissions: contents: read` no topo do arquivo vale para todos os jobs, e só o job `imagem` ganha `packages: write`. Sem isso, dependendo da configuração do repositório, o token pode ter escrita em tudo, e uma action de terceiro comprometida (ou um script de teste malicioso num PR) poderia, por exemplo, empurrar código para a `main`. Para endurecer mais, fixe as actions de terceiros pelo SHA do commit em vez da tag, que pode ser movida.
+</Callout>
+
+## Protegendo a main
+
+O workflow só bloqueia alguma coisa se o GitHub for instruído a exigir o resultado. Em Settings, Rules (ou Branches, em repositórios antigos), crie uma regra para a `main` com:
+
+- pull request obrigatório antes do merge, com pelo menos uma aprovação;
+- status checks obrigatórios: `lint`, `testes`, `integracao` e `vulnerabilidades`;
+- branch atualizada com a `main` antes do merge, para que o check rode sobre o código combinado.
+
+A partir daí, a CI deixa de ser uma sugestão. Um teste quebrado ou uma corrida de dados impede o merge, e quem revisa o PR gasta tempo com o design, não com o que uma máquina pode verificar.
+
+## Quando a CI fica lenta
+
+Um workflow que demora 20 minutos é contornado: as pessoas juntam mudanças em PRs gigantes ou passam a pedir para "mergear e corrigir depois". Os pontos de atenção num projeto Go:
+
+- **Cache.** Confira no log do `setup-go` se o cache foi restaurado. Sem ele, cada execução baixa e compila todas as dependências.
+- **Paralelismo.** Jobs independentes já rodam em paralelo; dentro do `go test`, pacotes rodam em paralelo por padrão, e `t.Parallel()` paraleliza testes de um mesmo pacote.
+- **Integração separada.** A build tag `integration` mantém o `go test ./...` rápido e deixa o custo dos contêineres para um job próprio.
+- **`paths-ignore`.** Mudanças só em Markdown podem pular a CI de código com `paths-ignore: ["**.md"]` no gatilho, desde que esses checks não sejam obrigatórios (um check obrigatório que nunca roda trava o PR).
+
+## O que esta versão ainda não faz
+
+O `agregador` agora tem um caminho confiável do commit até a imagem publicada, mas continua falando com o mundo só por JSON sobre HTTP. Quando outro serviço interno, escrito em Go ou em outra linguagem, precisar consumir os posts com contrato forte, tipos gerados e streaming, REST começa a mostrar limites. O próximo capítulo acrescenta um servidor gRPC ao lado da API REST, com o contrato definido em Protocol Buffers, e coloca o `buf lint` nesta mesma CI.
+
+## Na entrevista
+
+**Qual a diferença entre integração contínua e entrega contínua?** Integração contínua é integrar mudanças na branch principal com frequência, cada uma verificada automaticamente por build e testes. Entrega contínua vai além: todo commit que passa pela CI gera um artefato implantável, e o deploy vira uma decisão de negócio, não um projeto técnico.
+
+**Por que rodar os testes com `-race` na CI?** Porque condições de corrida são não determinísticas e quase nunca aparecem num teste comum. O detector instrumenta acessos à memória e acusa a corrida quando ela acontece durante o teste. O custo de desempenho impede usá-lo em produção, então a CI é o lugar dele.
+
+**O que o `govulncheck` faz de diferente de um scanner de dependências?** Ele analisa o grafo de chamadas e só reporta vulnerabilidades em funções que o código realmente alcança. Um scanner baseado em versões acusa qualquer dependência afetada, mesmo que você nunca chame a parte vulnerável.
+
+**Como você garante que o código gerado não está desatualizado?** Rodando o gerador na CI e comparando: `sqlc diff`, `go mod tidy -diff`, ou `go generate` seguido de `git diff --exit-code`. Se o resultado difere do que está commitado, o build falha.
+
+**Por que não publicar imagens a partir de pull requests?** Porque o código do PR ainda não foi revisado nem integrado, e PRs de forks podem conter código malicioso. Publicar só em push na `main` ou em tags, com permissão de escrita restrita a esse job, garante que o registro só recebe código aprovado.
+
+## Pratique
+
+1. Crie o `ci.yml` e o `.golangci.yml`, abra um PR e veja os cinco jobs rodando. Confira quanto tempo cada um leva com e sem cache.
+2. Introduza de propósito uma corrida de dados: um contador global incrementado por várias goroutines num teste. Veja o job `testes` falhar com `WARNING: DATA RACE` e corrija com `sync/atomic` ou mutex.
+3. Troque um `errors.Is(err, sql.ErrNoRows)` por `err == sql.ErrNoRows` e confirme que o `errorlint` acusa. Depois esqueça um `defer resp.Body.Close()` no scraper e veja o `bodyclose`.
+4. Configure a regra de proteção da `main` com os quatro checks obrigatórios e tente fazer merge de um PR vermelho.
+5. Faça um release: crie a tag `v0.1.0`, envie com `git push --tags` e confira no GHCR as imagens com a tag `0.1.0`. Rode a imagem da API publicada com `docker run` e verifique a versão no log de inicialização.
+
+<Quiz question="O job de testes falha com -race requires cgo. Qual a causa mais provável?" options={["O runner não tem Docker","CGO_ENABLED=0 foi definido no ambiente do workflow","A versão do Go no go.mod é antiga","O cache do setup-go está corrompido"]} answer={1} explanation="O detector de corrida depende de cgo. O binário de produção pode ser estático, mas os testes com -race precisam de cgo ligado, o padrão no runner Ubuntu." />
+
+<Quiz question="Por que o job imagem declara permissions packages: write só para ele?" options={["Porque o GHCR exige uma senha separada","Para seguir o princípio do menor privilégio: os outros jobs não podem escrever no registro","Para acelerar o upload","Porque a matrix não herda permissões"]} answer={1} explanation="O topo do workflow limita o GITHUB_TOKEN a leitura. Só o job que publica recebe escrita em pacotes, o que reduz o estrago de uma action ou script comprometido." />
+
+<Quiz question="Qual comando falha a CI se alguém esqueceu de rodar go mod tidy?" options={["go mod verify","go vet ./...","go mod tidy -diff","go list -m all"]} answer={2} explanation="O -diff, disponível desde o Go 1.23, imprime o que o tidy mudaria e sai com erro se houver diferença, sem alterar os arquivos. go mod verify só confere hashes do cache." />
+
+## Base no CodeForge
+
+- [CI/CD](/learn/system-design/ci-cd): os conceitos de pipeline, artefato e entrega contínua por trás deste workflow.
+- [Go: Docker com imagens multi-stage e distroless](/learn/carreira-go/go-docker-imagens-multi-stage): o Dockerfile que o job de imagem usa.
+- [Go: Testes de integração com banco, fuzzing e benchmarks](/learn/carreira-go/go-testes-integracao-fuzzing-benchmarks): a build tag `integration` e o testcontainers.
+- [Condições de corrida](/learn/concorrencia/condicoes-de-corrida): o que o detector de corrida procura.
+- [Estratégias de deploy](/learn/system-design/estrategias-de-deploy): o que fazer com a imagem publicada.
+
+## Referências
+
+- [GitHub Actions: compilando e testando Go](https://docs.github.com/actions/use-cases-and-examples/building-and-testing/building-and-testing-go)
+- [golangci-lint: configuração](https://golangci-lint.run/docs/configuration/)
+- [govulncheck](https://go.dev/doc/tutorial/govulncheck)
+- [O detector de corrida do Go](https://go.dev/doc/articles/race_detector)
+- [Publicando imagens no GitHub Container Registry](https://docs.github.com/packages/working-with-a-github-packages-registry/working-with-the-container-registry)

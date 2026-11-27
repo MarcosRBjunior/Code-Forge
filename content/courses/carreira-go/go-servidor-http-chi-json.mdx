@@ -1,0 +1,323 @@
+---
+title: "Go: Servidor HTTP com chi, CORS e respostas JSON"
+kind: lesson
+---
+
+A primeira versão de uma API costuma nascer com cada handler montando a sua própria resposta: um escreve o header `Content-Type`, outro esquece; um devolve erro como texto puro, outro como `{"message": ...}`, um terceiro com status 200 e a palavra "erro" no corpo. Quem consome a API precisa tratar cada rota como um caso especial, e o time descobre a inconsistência quando o front-end quebra. A estrutura que você monta antes da primeira rota de negócio (configuração, roteador, middleware, formato de resposta e de erro) é o que impede isso.
+
+Aqui o `agregador` deixa de ser um programa de terminal e vira um servidor HTTP. Ele lê a porta de um arquivo `.env`, monta as rotas com o roteador chi, aceita chamadas de navegadores com o middleware de CORS, padroniza toda resposta com `responderJSON` e todo erro com `responderErro`, e expõe as duas primeiras rotas: `GET /v1/healthz`, que diz se o serviço está no ar, e `GET /v1/err`, que mostra o formato de erro. É o esqueleto sobre o qual banco, autenticação e scraper vão se apoiar.
+
+**Você vai aprender:**
+
+- Organizar o projeto da API no layout plano e ler configuração de variáveis de ambiente com `godotenv`
+- Criar um roteador com chi, montar sub-roteadores versionados e restringir rotas por método
+- Configurar CORS com `go-chi/cors` e entender cada opção
+- Escrever helpers de resposta JSON e de erro com formato consistente
+- Subir o `http.Server` e testar as rotas com `curl`
+
+## O layout da API
+
+Nos capítulos anteriores o agregador era um programa de terminal com o pacote `internal/rss`. A API recomeça na raiz do mesmo módulo, num layout **plano**: tudo em `package main`, um arquivo por assunto. É o desenho mais simples possível para um serviço pequeno, e o Nível 2 o reorganiza em `cmd/` e `internal/` quando ele crescer.
+
+Antes de começar, guarde a versão de terminal no histórico e limpe a raiz:
+
+```bash
+git add -A && git commit -m "agregador de terminal"
+git tag v0-terminal
+git rm *.go    # só os .go da raiz: internal/ não é afetado
+```
+
+O `internal/rss` pode ficar como referência, porque o scraper vai reescrever o parsing de RSS em `rss.go`, e a tag permite voltar à versão de terminal quando quiser (`git checkout v0-terminal`). Ao fim deste capítulo a raiz fica assim:
+
+```text
+agregador/
+├── main.go              (carrega .env, monta rotas, inicia o servidor)
+├── json.go              (responderJSON, responderErro)
+├── handler_prontidao.go (GET /v1/healthz)
+├── handler_erro.go      (GET /v1/err)
+├── .env                 (PORT; fora do Git)
+├── .gitignore
+├── go.mod
+└── go.sum
+```
+
+## Configuração: variáveis de ambiente e .env
+
+A porta em que o servidor escuta, a URL do banco e qualquer segredo mudam entre a sua máquina, o CI e a produção. Por isso não ficam no código: ficam em **variáveis de ambiente**, lidas com `os.Getenv`. É uma das regras do *twelve-factor app*, e é como containers e plataformas de nuvem entregam configuração.
+
+Em desenvolvimento, exportar variáveis a cada terminal é tedioso. O pacote `godotenv` lê um arquivo `.env` e as coloca no ambiente do processo:
+
+```bash
+# .env
+PORT=8080
+```
+
+```bash
+# .gitignore
+.env
+agregador
+agregador.exe
+```
+
+O `.env` nunca vai para o Git: a partir do próximo capítulo ele guarda a senha do banco. Para documentar quais variáveis existem, versione um `.env.exemplo` com valores fictícios.
+
+Instale as dependências do capítulo:
+
+```bash
+go get github.com/joho/godotenv
+go get github.com/go-chi/chi/v5
+go get github.com/go-chi/cors
+go mod tidy
+```
+
+`go get` baixa o módulo e registra a versão no `go.mod`; o `go.sum` guarda os hashes que garantem que todo mundo compila exatamente o mesmo código. Alguns tutoriais rodam `go mod vendor` e versionam a pasta `vendor/` com o código das dependências. É opcional: com o proxy de módulos e o `go.sum`, o build é reprodutível sem ela. Use vendor quando o build precisa funcionar sem acesso à internet.
+
+<Callout type="warning" title="godotenv não sobrescreve o ambiente">
+`godotenv.Load()` só define variáveis que **ainda não existem** no ambiente. Se você rodou `export PORT=8000` no terminal, mudar o `.env` para 8080 não tem efeito, e o servidor sobe na 8000 sem explicar por quê. Abra um terminal novo ou rode `unset PORT`. É o comportamento certo para produção: lá as variáveis vêm do ambiente e devem prevalecer sobre qualquer arquivo.
+</Callout>
+
+## O main: roteador, CORS e servidor
+
+```go
+// main.go
+package main
+
+import (
+	"log"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/cors"
+	"github.com/joho/godotenv"
+)
+
+func main() {
+	if err := godotenv.Load(); err != nil {
+		log.Println("aviso: .env não encontrado, usando só as variáveis do ambiente")
+	}
+
+	porta := os.Getenv("PORT")
+	if porta == "" {
+		log.Fatal("PORT não está definida no ambiente")
+	}
+
+	roteador := chi.NewRouter()
+	roteador.Use(cors.Handler(cors.Options{
+		AllowedOrigins:   []string{"https://*", "http://*"},
+		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"*"},
+		ExposedHeaders:   []string{"Link"},
+		AllowCredentials: false,
+		MaxAge:           300,
+	}))
+
+	v1Router := chi.NewRouter()
+	v1Router.Get("/healthz", handlerProntidao)
+	v1Router.Get("/err", handlerErro)
+	roteador.Mount("/v1", v1Router)
+
+	srv := &http.Server{
+		Addr:              ":" + porta,
+		Handler:           roteador,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	log.Printf("servidor ouvindo na porta %s", porta)
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Os pontos que importam:
+
+- **`.env` ausente não é fatal.** Em produção o arquivo não existe, e as variáveis vêm do ambiente. Já `PORT` ausente é fatal: sem ela o servidor não tem onde escutar, e falhar na partida, com mensagem clara, é melhor que subir num lugar inesperado.
+- **`chi.NewRouter()`** devolve um `*chi.Mux`, que implementa `http.Handler`. O chi é um roteador leve construído sobre os tipos da biblioteca padrão: handlers continuam sendo `func(http.ResponseWriter, *http.Request)`, e qualquer middleware no formato `func(http.Handler) http.Handler` funciona com ele.
+- **`v1Router` montado em `/v1`.** As rotas são registradas relativas ao sub-roteador (`/healthz`) e o `Mount` as coloca sob o prefixo, resultando em `/v1/healthz`. Uma mudança incompatível no futuro nasce num `v2Router` em `/v2`, e os clientes antigos continuam funcionando.
+- **`Get` em vez de `HandleFunc`.** `v1Router.Get` só atende `GET`; um `POST /v1/healthz` recebe `405 Method Not Allowed` automaticamente. Com `HandleFunc`, qualquer método chegaria ao handler.
+- **`http.Server` explícito.** `http.ListenAndServe(":8080", roteador)` funciona, mas não deixa configurar timeouts. O `ReadHeaderTimeout` limita quanto tempo um cliente pode levar para enviar os headers, a defesa básica contra conexões lentas que prendem o servidor (ataque Slowloris). O capítulo de `context` do Nível 2 completa os timeouts e acrescenta o desligamento gracioso.
+- **`ListenAndServe` bloqueia.** O `main` fica parado nessa linha atendendo requisições, cada uma na sua própria goroutine, criada pelo próprio servidor. A função só retorna com erro, por exemplo se a porta já estiver em uso.
+
+As opções do CORS, uma a uma: `AllowedOrigins` com curingas aceita qualquer origem http ou https (permissivo de propósito, para desenvolvimento); `AllowedMethods` e `AllowedHeaders` dizem ao navegador o que ele pode usar nas requisições; `ExposedHeaders` lista os headers de resposta que o JavaScript pode ler; `AllowCredentials: false` impede o envio de cookies, que o agregador não usa; e `MaxAge: 300` deixa o navegador guardar a resposta do preflight por 5 minutos, poupando uma requisição `OPTIONS` antes de cada chamada.
+
+<Callout type="warning" title="Rotas do chi começam com barra">
+`v1Router.Get("healthz", ...)` sem a barra inicial não dá erro de compilação: o chi entra em `panic` ao registrar a rota, com a mensagem "routing pattern must begin with '/'", e o servidor nem sobe. O mesmo vale para o `Mount`. Como acontece na partida, é fácil de ver, mas confunde na primeira vez.
+</Callout>
+
+## Respostas JSON padronizadas
+
+Todo handler do agregador responde JSON. Em vez de repetir serialização, header e status em cada um, dois helpers concentram a lógica. Muitos tutoriais os chamam de `respondWithJSON` e `respondWithError`:
+
+```go
+// json.go
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+)
+
+func responderJSON(w http.ResponseWriter, status int, payload any) {
+	dados, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("falha ao serializar a resposta JSON %v: %v", payload, err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if _, err := w.Write(dados); err != nil {
+		log.Printf("falha ao escrever a resposta: %v", err)
+	}
+}
+
+func responderErro(w http.ResponseWriter, status int, msg string) {
+	if status > 499 {
+		log.Println("respondendo com erro 5XX:", msg)
+	}
+	type respostaErro struct {
+		Erro string `json:"erro"`
+	}
+	responderJSON(w, status, respostaErro{Erro: msg})
+}
+```
+
+Decisões de projeto embutidas aqui:
+
+- **Serializar antes de escrever.** `json.Marshal` roda primeiro; se falhar (um canal ou uma função dentro do payload, por exemplo), ainda dá tempo de responder 500, porque nada foi enviado ao cliente.
+- **A ordem é header, status, corpo.** `w.Header().Set` só tem efeito antes de `WriteHeader`; depois que o status sai, os headers já foram enviados. E `w.Write` sem `WriteHeader` antes envia 200 implicitamente.
+- **Erro tem um formato só: `{"erro": "mensagem"}`.** Os clientes tratam qualquer erro da API do mesmo jeito, e a documentação descreve o formato uma vez. O Nível 2 discute o formato padronizado da RFC 9457 (problem details) como evolução.
+- **Só 5xx vai para o log.** Um 4xx é o cliente usando a API de forma errada, e logar cada um enche os logs de ruído. Um 5xx é defeito ou dependência fora do ar: precisa aparecer para quem opera o serviço.
+- **O erro de `w.Write` é registrado, não ignorado.** Ele acontece quando o cliente fecha a conexão no meio da resposta; não há o que responder, mas o log ajuda a investigar.
+
+<Callout type="tip" title="Mensagem de erro é para o cliente, detalhe é para o log">
+A mensagem de `responderErro` vai para quem chamou a API. Nunca coloque nela o texto bruto de um erro do banco, um stack trace ou nomes de tabelas: isso expõe a estrutura interna a qualquer um. Responda algo útil para o cliente ("não foi possível criar o usuário") e registre o erro completo no log do servidor.
+</Callout>
+
+## Os primeiros handlers
+
+O endpoint de saúde só responde se o processo está de pé e atendendo. O nome `healthz` vem do Kubernetes, onde sondas chamam esse caminho periodicamente para decidir se o container deve ser reiniciado:
+
+```go
+// handler_prontidao.go
+package main
+
+import "net/http"
+
+func handlerProntidao(w http.ResponseWriter, r *http.Request) {
+	responderJSON(w, http.StatusOK, struct{}{})
+}
+```
+
+`struct{}{}` é uma struct vazia, serializada como `{}`. O que interessa ao chamador é o status 200. A rota de erro existe para conferir o formato de erro de ponta a ponta:
+
+```go
+// handler_erro.go
+package main
+
+import "net/http"
+
+func handlerErro(w http.ResponseWriter, r *http.Request) {
+	responderErro(w, http.StatusBadRequest, "algo deu errado")
+}
+```
+
+O parâmetro `r` não é usado nos dois handlers, e tudo bem: Go reclama de variáveis locais não usadas, não de parâmetros. A assinatura precisa ser exatamente `func(http.ResponseWriter, *http.Request)` para o roteador aceitar a função.
+
+## Rodando e testando
+
+```bash
+go build -o agregador && ./agregador
+# 2026/11/27 10:30:00 servidor ouvindo na porta 8080
+```
+
+No Windows, `go build -o agregador.exe` e `.\agregador.exe`; ou simplesmente `go run .` em qualquer sistema. Em outro terminal:
+
+```bash
+curl -i localhost:8080/v1/healthz
+# HTTP/1.1 200 OK
+# Content-Type: application/json
+# {}
+
+curl -i -X POST localhost:8080/v1/healthz
+# HTTP/1.1 405 Method Not Allowed
+
+curl -i localhost:8080/v1/err
+# HTTP/1.1 400 Bad Request
+# {"erro":"algo deu errado"}
+
+curl -i localhost:8080/
+# HTTP/1.1 404 Not Found
+
+curl -i -X OPTIONS localhost:8080/v1/healthz \
+  -H "Origin: http://localhost:5173" \
+  -H "Access-Control-Request-Method: GET"
+# HTTP/1.1 200 OK
+# Access-Control-Allow-Origin: http://localhost:5173
+# Access-Control-Allow-Methods: GET
+# Access-Control-Max-Age: 300
+```
+
+O último comando simula o preflight de um front-end rodando na porta 5173. Sem o middleware de CORS, o navegador bloquearia a chamada, mesmo com o servidor respondendo 200.
+
+## E a biblioteca padrão?
+
+Desde o Go 1.22 o `http.ServeMux` aceita método e parâmetros no padrão, e cobre boa parte do que o chi faz:
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /v1/healthz", handlerProntidao)
+mux.HandleFunc("GET /v1/err", handlerErro)
+mux.HandleFunc("DELETE /v1/inscricoes/{inscricaoID}", handlerExcluirInscricao) // r.PathValue("inscricaoID")
+```
+
+Para um serviço novo, começar só com a biblioteca padrão é uma escolha defensável. O chi continua útil pelos sub-roteadores com `Mount`, pela aplicação de middlewares a grupos de rotas (`Group`, `With`) e pelo pacote `chi/middleware`, com logger, recuperação de panic, request ID e timeout prontos. Como os dois usam os mesmos tipos, trocar um pelo outro mexe só no `main`.
+
+## O que esta versão ainda não faz
+
+O servidor está de pé, mas não guarda nada: não há usuários, feeds nem posts. O próximo capítulo conecta o agregador ao PostgreSQL, cria a tabela `usuarios` com uma migração do goose, gera o código de acesso ao banco com o sqlc e implementa a primeira rota de negócio, `POST /v1/usuarios`, decodificando o JSON da requisição.
+
+## Na entrevista
+
+**Por que ler configuração de variáveis de ambiente em vez de deixar no código?** Porque ela muda entre ambientes e pode conter segredos. Variáveis de ambiente permitem usar o mesmo binário em desenvolvimento, CI e produção, e mantêm senhas fora do repositório.
+
+**O que acontece se você chamar w.Header().Set depois de w.WriteHeader?** Nada: o header é ignorado, porque status e headers já foram enviados. A ordem correta é definir headers, chamar `WriteHeader` e só então escrever o corpo.
+
+**Por que versionar a API com /v1?** Para poder introduzir mudanças incompatíveis numa nova versão (`/v2`) sem quebrar clientes existentes, que continuam usando `/v1` até migrar.
+
+**Por que o helper de erro só registra 5xx no log?** Porque 4xx indicam uso incorreto pelo cliente e são esperados; registrá-los gera ruído. 5xx indicam falha do servidor e precisam ser vistos e corrigidos.
+
+**Para que serve o ReadHeaderTimeout?** Para limitar o tempo que um cliente tem para enviar os headers da requisição. Sem ele, conexões propositalmente lentas podem ocupar o servidor indefinidamente.
+
+## Pratique
+
+1. Rode o servidor sem o `.env` e depois sem `PORT` no `.env`. Compare as mensagens e explique por que um caso é fatal e o outro não.
+2. Acrescente `roteador.Use(middleware.Logger)` e `roteador.Use(middleware.Recoverer)` do pacote `github.com/go-chi/chi/v5/middleware`. Faça uma requisição e leia a linha de log gerada.
+3. Crie `GET /v1/versao`, que responde `{"versao": "0.1.0", "go": "..."}` usando `runtime.Version()`. Defina uma struct com tags JSON para a resposta.
+4. Restrinja o CORS para aceitar apenas `http://localhost:5173` e repita o preflight com outra origem. O que muda nos headers da resposta?
+5. Escreva uma versão de `main.go` usando só `http.NewServeMux` com padrões do Go 1.22 e compare o tamanho e a clareza com a versão do chi.
+
+<Quiz question="Você exportou PORT=8000 no terminal e o .env tem PORT=8080. Em qual porta o servidor sobe com godotenv.Load()?" options={["8080, porque o .env tem prioridade","8000, porque godotenv não sobrescreve variáveis que já existem","Nenhuma: o programa falha com conflito de configuração","Uma porta aleatória"]} answer={1} explanation="godotenv.Load só define variáveis ausentes. O valor exportado no shell prevalece, o que é o comportamento desejado em produção, onde o ambiente manda." />
+
+<Quiz question="Uma requisição POST chega em /v1/healthz, registrada com v1Router.Get. O que o chi responde?" options={["200, porque a rota existe","404 Not Found","405 Method Not Allowed","400 Bad Request"]} answer={2} explanation="O caminho existe, mas não para esse método. O chi responde 405 automaticamente; com HandleFunc, o handler atenderia qualquer método." />
+
+<Quiz question="Por que responderJSON chama json.Marshal antes de escrever qualquer coisa na resposta?" options={["Para, se a serialização falhar, ainda conseguir responder 500, já que nada foi enviado ao cliente","Porque o Content-Type só pode ser definido depois do Marshal","Porque json.Marshal é mais rápido que json.NewEncoder","Para comprimir o corpo antes do envio"]} answer={0} explanation="Depois que status e corpo começam a sair, não dá mais para trocar o status. Serializar primeiro permite detectar o erro e responder 500 de forma limpa." />
+
+## Base no CodeForge
+
+- [HTTP e fundamentos da web para o back-end em Go](/learn/carreira-go/http-fundamentos-web-back-end-go): métodos, status, headers e CORS, a teoria deste capítulo.
+- [Go: PostgreSQL com goose e sqlc](/learn/carreira-go/go-postgresql-goose-sqlc): o próximo passo, com banco e a primeira rota de negócio.
+- [HTTP/1.1](/learn/redes/http-1): o protocolo que o `http.Server` fala.
+- [API gateway](/learn/system-design/api-gateway): onde CORS, versionamento e roteamento vivem em sistemas maiores.
+- [Injeção de dependência](/learn/lld/injecao-de-dependencia): a ideia por trás de passar configuração aos handlers, que começa no próximo capítulo.
+
+## Referências
+
+- [Documentação do chi](https://go-chi.io/)
+- [github.com/go-chi/cors](https://pkg.go.dev/github.com/go-chi/cors)
+- [github.com/joho/godotenv](https://pkg.go.dev/github.com/joho/godotenv)
+- [Pacote net/http: Server](https://pkg.go.dev/net/http#Server)
+- [Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements)

@@ -1,0 +1,437 @@
+---
+title: "Go: PostgreSQL com goose e sqlc"
+kind: lesson
+---
+
+Um servidor que esquece tudo ao reiniciar não serve para quase nada, e guardar dados de verdade traz dois problemas que todo time de back-end enfrenta. O primeiro é a **evolução do esquema**: a tabela que você cria hoje vai ganhar colunas e índices, e cada máquina (a sua, a do colega, o CI, a produção) precisa chegar exatamente ao mesmo formato, na mesma ordem. O segundo é o **código de acesso**: escrever à mão o `Scan` de cada coluna para cada consulta é repetitivo e frágil, e um ORM esconde o SQL atrás de uma API própria, gerando consultas que você não escreveu e nem sempre entende.
+
+Aqui o `agregador` ganha um banco PostgreSQL 17. O esquema passa a ser versionado em migrações do **goose**, arquivos SQL numerados que sobem e descem; as consultas são escritas em SQL puro, e o **sqlc** gera a partir delas código Go tipado. O servidor ganha a `apiConfig`, que entrega o banco aos handlers, e a primeira rota de negócio: `POST /v1/usuarios`, que decodifica o JSON da requisição, cria o usuário e devolve o registro com as chaves em snake_case.
+
+**Você vai aprender:**
+
+- Subir um PostgreSQL local e conectar o Go a ele com `database/sql` e o driver pgx
+- Versionar o esquema com migrações do goose e aplicá-las para cima e para baixo
+- Escrever consultas em SQL e gerar código Go tipado com o sqlc
+- Injetar o banco nos handlers com a `apiConfig` e handlers como métodos
+- Decodificar o corpo JSON, validar a entrada e responder com um modelo próprio da API
+
+## Subindo o PostgreSQL
+
+O jeito mais rápido de ter um PostgreSQL 17 igual em qualquer máquina é um container:
+
+```bash
+docker run -d --name agregador-db \
+  -e POSTGRES_USER=agregador \
+  -e POSTGRES_PASSWORD=agregador \
+  -e POSTGRES_DB=agregador \
+  -p 5432:5432 \
+  postgres:17
+
+docker exec -it agregador-db psql -U agregador -c "SELECT version();"
+# PostgreSQL 17.x on x86_64-pc-linux-gnu ...
+```
+
+Se preferir instalar direto no sistema (instalador oficial no Windows e no macOS, gerenciador de pacotes no Linux), crie o usuário e o banco `agregador` com a mesma senha. Para consultas avulsas use o `psql`, o pgAdmin, o DBeaver ou a extensão do seu editor: são clientes de SQL, assim como o `curl` é um cliente de HTTP.
+
+## Por que goose e sqlc
+
+Há três caminhos comuns para falar com banco em Go:
+
+- **`database/sql` puro**: você escreve o SQL e faz o `Scan` de cada coluna à mão. Total controle, muito código repetitivo, e um erro na ordem das colunas só aparece em execução.
+- **ORM (GORM, ent)**: você descreve modelos em Go e a biblioteca gera o SQL. Produtivo no começo, mas as consultas ficam escondidas, e otimizar uma delas significa brigar com a abstração.
+- **Geração de código (sqlc)**: você escreve SQL de verdade e o sqlc gera as funções Go com os tipos certos, verificando a consulta contra o esquema **em tempo de geração**. Uma coluna com nome errado falha no `sqlc generate`, não em produção.
+
+O agregador usa o terceiro, com o goose cuidando das migrações. Nenhum dos dois é um framework: o código gerado usa a biblioteca padrão, e você pode lê-lo inteiro. Instale as ferramentas de linha de comando:
+
+```bash
+go install github.com/pressly/goose/v3/cmd/goose@latest
+go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
+
+goose -version
+sqlc version
+```
+
+O `go install` coloca os binários em `$(go env GOPATH)/bin`; se o terminal não os encontrar, acrescente essa pasta ao `PATH`.
+
+## A primeira migração
+
+Uma **migração** é um arquivo com duas partes: `Up`, que aplica uma mudança no esquema, e `Down`, que a desfaz. O goose lê as seções por comentários especiais e executa os arquivos em ordem numérica:
+
+```sql
+-- sql/schema/001_usuarios.sql
+-- +goose Up
+CREATE TABLE usuarios (
+    id UUID PRIMARY KEY,
+    criado_em TIMESTAMP NOT NULL,
+    atualizado_em TIMESTAMP NOT NULL,
+    nome TEXT NOT NULL
+);
+
+-- +goose Down
+DROP TABLE usuarios;
+```
+
+Duas escolhas de modelagem. O `id` é um **UUID** gerado pela aplicação, não um inteiro sequencial: ele não revela quantos usuários existem, não permite adivinhar o id do próximo e pode ser criado antes de falar com o banco. E as colunas são `NOT NULL` sempre que um valor ausente não faz sentido: o banco é a última linha de defesa da integridade dos dados.
+
+Aplique a migração de dentro da pasta `sql/schema`:
+
+```bash
+cd sql/schema
+goose postgres "postgres://agregador:agregador@localhost:5432/agregador" up
+# OK   001_usuarios.sql (8.41ms)
+# goose: successfully migrated database to version: 1
+
+goose postgres "postgres://agregador:agregador@localhost:5432/agregador" status
+goose postgres "postgres://agregador:agregador@localhost:5432/agregador" down
+goose postgres "postgres://agregador:agregador@localhost:5432/agregador" up
+cd ../..
+```
+
+Rode `down` e `up` pelo menos uma vez: uma migração cujo `Down` não funciona só é descoberta no pior momento, quando você precisa desfazer algo em produção. O goose cria a tabela `goose_db_version` para registrar o que já foi aplicado, por isso rodar `up` de novo não faz nada: o banco já está na versão mais recente. Para não colar a URL toda vez, o goose também lê as variáveis `GOOSE_DRIVER` e `GOOSE_DBSTRING`, e aceita `-dir sql/schema` para rodar da raiz.
+
+<Callout type="warning" title="TIMESTAMP não guarda fuso horário">
+`TIMESTAMP` (sem `WITH TIME ZONE`) guarda data e hora "de parede", sem fuso. Se uma parte do código gravar no horário local e outra em UTC, os valores ficam incomparáveis e nada avisa. O agregador segue uma regra simples: **toda data é gravada em UTC** (`time.Now().UTC()`). Em projetos novos, `TIMESTAMPTZ` costuma ser a escolha mais segura, porque o banco converte para UTC na gravação; a regra do UTC no código vale para os dois.
+</Callout>
+
+## Configurando o sqlc
+
+O `sqlc.yaml` fica na raiz e diz onde estão o esquema, as consultas e onde gerar o código:
+
+```yaml
+# sqlc.yaml
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema: "sql/schema"
+    queries: "sql/queries"
+    gen:
+      go:
+        package: "database"
+        out: "internal/database"
+```
+
+O sqlc lê as migrações do goose como esquema (entende as seções e ignora o `Down`), então a mesma fonte de verdade serve para os dois. A primeira consulta:
+
+```sql
+-- sql/queries/usuarios.sql
+-- name: CriarUsuario :one
+INSERT INTO usuarios (id, criado_em, atualizado_em, nome)
+VALUES ($1, $2, $3, $4)
+RETURNING *;
+```
+
+O comentário `-- name:` dá o nome do método gerado, e o sufixo diz o formato do retorno: `:one` devolve uma linha, `:many` uma slice, `:exec` só o erro. `$1` a `$4` são **parâmetros posicionais** do PostgreSQL, e `RETURNING *` devolve a linha inserida, poupando um `SELECT` extra. Gere o código sempre da raiz do projeto, onde está o `sqlc.yaml`:
+
+```bash
+sqlc generate
+```
+
+```go
+// internal/database/models.go (gerado)
+type Usuario struct {
+	ID           uuid.UUID
+	CriadoEm     time.Time
+	AtualizadoEm time.Time
+	Nome         string
+}
+
+// internal/database/usuarios.sql.go (gerado, resumido)
+type CriarUsuarioParams struct {
+	ID           uuid.UUID
+	CriadoEm     time.Time
+	AtualizadoEm time.Time
+	Nome         string
+}
+
+func (q *Queries) CriarUsuario(ctx context.Context, arg CriarUsuarioParams) (Usuario, error)
+```
+
+O sqlc pôs a tabela `usuarios` no singular (`Usuario`), converteu `criado_em` em `CriadoEm`, mapeou `UUID` para `uuid.UUID` (do pacote `github.com/google/uuid`) e `TIMESTAMP NOT NULL` para `time.Time`. Quando há mais de um parâmetro, eles viram uma struct `...Params`, o que evita trocar a ordem de dois argumentos do mesmo tipo. O arquivo `db.go` traz o tipo `Queries` e a função `New`.
+
+<Callout type="tip" title="Código gerado não se edita">
+Tudo em `internal/database` é sobrescrito a cada `sqlc generate`. Se um nome ou tipo não ficou como você quer, mude a consulta, a migração ou o `sqlc.yaml` (que tem opções como `rename` e `overrides`) e gere de novo. Versione o código gerado junto com o SQL: quem clona o repositório compila sem precisar do sqlc instalado.
+</Callout>
+
+## Conectando o Go ao banco
+
+O pacote `database/sql` da biblioteca padrão define a interface; o **driver** de cada banco a implementa. O agregador usa o pgx, o driver PostgreSQL mais ativo do ecossistema, no modo compatível com `database/sql`. Tutoriais mais antigos usam `github.com/lib/pq`, que hoje está em modo de manutenção.
+
+```bash
+go get github.com/jackc/pgx/v5
+go get github.com/google/uuid
+go mod tidy
+```
+
+```bash
+# .env
+PORT=8080
+DB_URL=postgres://agregador:agregador@localhost:5432/agregador?sslmode=disable
+```
+
+A URL de conexão tem o formato `postgres://usuario:senha@host:porta/banco?opcoes`. O `sslmode=disable` só é aceitável no banco local; em qualquer banco acessado pela rede, a conexão deve usar TLS (`sslmode=require` ou mais forte).
+
+O `main.go` ganha a conexão, a `apiConfig` e a rota nova (as partes que já existiam ficam como estavam):
+
+```go
+// main.go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"log"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/cors"
+	_ "github.com/jackc/pgx/v5/stdlib" // registra o driver "pgx" no database/sql
+	"github.com/joho/godotenv"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+type apiConfig struct {
+	DB *database.Queries
+}
+
+func main() {
+	if err := godotenv.Load(); err != nil {
+		log.Println("aviso: .env não encontrado, usando só as variáveis do ambiente")
+	}
+
+	porta := os.Getenv("PORT")
+	if porta == "" {
+		log.Fatal("PORT não está definida no ambiente")
+	}
+	dbURL := os.Getenv("DB_URL")
+	if dbURL == "" {
+		log.Fatal("DB_URL não está definida no ambiente")
+	}
+
+	conn, err := sql.Open("pgx", dbURL)
+	if err != nil {
+		log.Fatalf("abrindo o banco: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err = conn.PingContext(ctx)
+	cancel()
+	if err != nil {
+		log.Fatalf("conectando ao banco: %v", err)
+	}
+
+	db := database.New(conn)
+	apiCfg := apiConfig{DB: db}
+
+	roteador := chi.NewRouter()
+	roteador.Use(cors.Handler(cors.Options{
+		AllowedOrigins:   []string{"https://*", "http://*"},
+		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"*"},
+		ExposedHeaders:   []string{"Link"},
+		AllowCredentials: false,
+		MaxAge:           300,
+	}))
+
+	v1Router := chi.NewRouter()
+	v1Router.Get("/healthz", handlerProntidao)
+	v1Router.Get("/err", handlerErro)
+	v1Router.Post("/usuarios", apiCfg.handlerCriarUsuario)
+	roteador.Mount("/v1", v1Router)
+
+	srv := &http.Server{
+		Addr:              ":" + porta,
+		Handler:           roteador,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	log.Printf("servidor ouvindo na porta %s", porta)
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+O import com `_` é um **import em branco**: o `main` não chama nada do pacote `stdlib`, mas importá-lo executa a sua função `init`, que registra o driver com o nome `"pgx"`. É por isso que `sql.Open("pgx", ...)` funciona. Sem a linha, o erro é `sql: unknown driver "pgx"`.
+
+`*sql.DB` não é uma conexão: é um **pool** de conexões, seguro para uso concorrente, que abre e reaproveita conexões conforme a demanda. Você cria um só, no `main`, e o compartilha. `database.New(conn)` apenas o embrulha no tipo `Queries` gerado, sem possibilidade de erro.
+
+<Callout type="warning" title="sql.Open não conecta">
+`sql.Open` só valida os argumentos e prepara o pool; a primeira conexão real acontece na primeira consulta. Com senha errada ou banco desligado, o servidor sobe "normalmente" e falha na primeira requisição, com o erro aparecendo longe da causa. O `PingContext` com timeout no `main` força a conexão na partida e falha cedo, com uma mensagem clara.
+</Callout>
+
+## Handlers como métodos: a apiConfig
+
+O roteador exige a assinatura `func(http.ResponseWriter, *http.Request)`, sem espaço para um parâmetro de banco. A saída idiomática é transformar o handler em **método** de uma struct que carrega as dependências: a assinatura continua a mesma, e o handler acessa `apiCfg.DB` pelo receiver. Em `v1Router.Post("/usuarios", apiCfg.handlerCriarUsuario)`, a expressão sem parênteses é um **method value**, uma função já presa ao `apiCfg`.
+
+Essa é a forma mais simples de injeção de dependência: as dependências são criadas uma vez no `main` e entregues explicitamente, sem variáveis globais. Nos testes do Nível 2, a mesma struct recebe um banco falso.
+
+## O handler de criação de usuário
+
+```go
+// handler_usuario.go
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+func (apiCfg *apiConfig) handlerCriarUsuario(w http.ResponseWriter, r *http.Request) {
+	type parametros struct {
+		Nome string `json:"nome"`
+	}
+	var params parametros
+	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+		responderErro(w, http.StatusBadRequest, "JSON inválido")
+		return
+	}
+	nome := strings.TrimSpace(params.Nome)
+	if nome == "" {
+		responderErro(w, http.StatusBadRequest, "o nome é obrigatório")
+		return
+	}
+
+	agora := time.Now().UTC()
+	usuario, err := apiCfg.DB.CriarUsuario(r.Context(), database.CriarUsuarioParams{
+		ID:           uuid.New(),
+		CriadoEm:     agora,
+		AtualizadoEm: agora,
+		Nome:         nome,
+	})
+	if err != nil {
+		log.Printf("criar usuário: %v", err)
+		responderErro(w, http.StatusInternalServerError, "não foi possível criar o usuário")
+		return
+	}
+
+	responderJSON(w, http.StatusCreated, converterUsuario(usuario))
+}
+```
+
+O fluxo é o de todo handler de escrita do agregador: **decodificar, validar, executar, responder**, com um `return` logo depois de cada erro (guard clauses). Alguns detalhes:
+
+- A struct `parametros` é declarada dentro da função porque só serve a esse handler. `json.NewDecoder(r.Body)` lê direto do corpo; o servidor fecha `r.Body` sozinho ao fim da requisição.
+- JSON malformado e nome vazio são erros do cliente (400). Falha no banco é erro do servidor (500): o detalhe vai para o log, e o cliente recebe uma mensagem genérica.
+- `r.Context()` é o contexto da requisição: se o cliente desistir, o driver pode abandonar a consulta.
+- Criação bem-sucedida responde **201 Created**, não 200.
+- `uuid.New()` gera um UUID versão 4 aleatório.
+
+<Callout type="note" title="Parâmetros não são concatenação">
+O nome vai para o banco como valor do parâmetro `$4`, enviado separado do texto do SQL. Ele nunca é colado na consulta, então um nome como `'); DROP TABLE usuarios; --` é gravado literalmente, sem executar nada. Montar SQL com `fmt.Sprintf` e dados do usuário é a receita clássica de SQL injection; com o sqlc, o caminho natural já é o seguro.
+</Callout>
+
+## O modelo da API: models.go
+
+Se o handler respondesse com `database.Usuario` direto, o JSON sairia com as chaves `ID`, `CriadoEm` e `AtualizadoEm`, os nomes dos campos Go, porque a struct gerada não tem tags. E você não pode acrescentar tags num código que o sqlc sobrescreve. A solução é um tipo próprio da API, com a conversão explícita:
+
+```go
+// models.go
+package main
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+type Usuario struct {
+	ID           uuid.UUID `json:"id"`
+	CriadoEm     time.Time `json:"criado_em"`
+	AtualizadoEm time.Time `json:"atualizado_em"`
+	Nome         string    `json:"nome"`
+}
+
+func converterUsuario(u database.Usuario) Usuario {
+	return Usuario{
+		ID:           u.ID,
+		CriadoEm:     u.CriadoEm,
+		AtualizadoEm: u.AtualizadoEm,
+		Nome:         u.Nome,
+	}
+}
+```
+
+Além das chaves em snake_case, o modelo separa o formato do banco do contrato da API: uma coluna nova não vaza para os clientes até você decidir incluí-la na conversão, e um campo sensível (como uma senha, no Nível 2) nunca sai por acidente.
+
+## Testando de ponta a ponta
+
+```bash
+go build -o agregador && ./agregador
+
+curl -i -X POST localhost:8080/v1/usuarios -d '{"nome": "Ana"}'
+# HTTP/1.1 201 Created
+# Content-Type: application/json
+# {"id":"6f1c2b9e-...","criado_em":"2026-11-27T13:45:10.123456Z","atualizado_em":"2026-11-27T13:45:10.123456Z","nome":"Ana"}
+
+curl -i -X POST localhost:8080/v1/usuarios -d '{"nome": '
+# HTTP/1.1 400 Bad Request
+# {"erro":"JSON inválido"}
+
+curl -i -X POST localhost:8080/v1/usuarios -d '{"nome": "   "}'
+# HTTP/1.1 400 Bad Request
+# {"erro":"o nome é obrigatório"}
+```
+
+```bash
+docker exec -it agregador-db psql -U agregador -c "SELECT id, nome, criado_em FROM usuarios;"
+```
+
+Pare o container (`docker stop agregador-db`) e faça outra requisição: o handler responde 500, e o log do servidor mostra a causa real. Ligue-o de novo (`docker start agregador-db`) e o pool reconecta sozinho.
+
+## O que esta versão ainda não faz
+
+Qualquer pessoa cria usuários, mas nenhum usuário consegue provar quem é na requisição seguinte. O próximo capítulo acrescenta a migração `002_usuarios_chave_api.sql`, que dá a cada usuário uma chave de API gerada pelo banco, cria o pacote `internal/auth` para ler o header `Authorization` e escreve o middleware que protege as rotas, começando por `GET /v1/usuarios`.
+
+## Na entrevista
+
+**O que é uma migração de banco e por que versioná-la?** É um script que muda o esquema, com um passo para aplicar e outro para desfazer. Versionadas e numeradas no repositório, garantem que todos os ambientes cheguem ao mesmo esquema na mesma ordem, e a ferramenta registra o que já foi aplicado em cada banco.
+
+**Qual a diferença entre usar um ORM e o sqlc?** O ORM gera o SQL a partir de modelos em código, o que esconde as consultas. O sqlc parte do SQL escrito por você e gera código Go tipado, verificando as consultas contra o esquema na geração: você controla o SQL e ganha segurança de tipos.
+
+**Por que o driver é importado com underscore?** Porque o código não chama o pacote diretamente; o import existe só para executar o `init` do driver, que o registra no `database/sql` com um nome usado em `sql.Open`.
+
+**O que é o sql.DB?** Um pool de conexões seguro para uso concorrente, não uma conexão única. Cria-se um por banco, no início do programa, e ele é compartilhado; `sql.Open` não conecta, por isso se usa `Ping` para validar na partida.
+
+**Como o sqlc e o database/sql evitam SQL injection?** Os valores vão como parâmetros (`$1`, `$2`), enviados separadamente do texto da consulta, e o banco nunca os interpreta como SQL. O risco volta se alguém montar a consulta concatenando strings.
+
+## Pratique
+
+1. Rode `goose down` e `goose up` e confira, no `psql`, o conteúdo da tabela `goose_db_version` depois de cada comando.
+2. Escreva a consulta `ListarUsuarios :many` (ordenada por `criado_em`), gere o código e exponha temporariamente `GET /v1/usuarios/todos`, convertendo cada item com `converterUsuario`.
+3. Acrescente `dec.DisallowUnknownFields()` ao decoder e envie `{"nome": "Ana", "idade": 30}`. Qual resposta faz mais sentido para a sua API?
+4. Limite o nome a 100 caracteres (conte com `utf8.RuneCountInString`, não `len`) e responda 400 acima disso. Por que contar bytes estaria errado para "João"?
+5. Configure `conn.SetMaxOpenConns(10)` e `conn.SetConnMaxIdleTime(5 * time.Minute)` no `main` e explique o que cada um controla no pool.
+
+<Quiz question="O que acontece quando sql.Open recebe uma URL com a senha errada?" options={["Devolve um erro de autenticação na hora","Entra em panic","O programa trava esperando o banco","Devolve o pool sem erro, e a falha só aparece na primeira consulta ou num Ping"]} answer={3} explanation="sql.Open só valida os argumentos e prepara o pool. A conexão real é aberta sob demanda, por isso o main chama PingContext para falhar cedo." />
+
+<Quiz question="Por que o agregador não responde com database.Usuario direto?" options={["Porque database.Usuario não pode ser serializado em JSON","Porque a struct gerada não tem tags json, e editá-la é inútil, já que o sqlc a sobrescreve","Porque structs de outro pacote não podem ser passadas para responderJSON","Porque database.Usuario não tem o campo ID"]} answer={1} explanation="Sem tags, as chaves seriam os nomes dos campos Go. O modelo em models.go define as chaves em snake_case e separa o contrato da API do formato do banco." />
+
+<Quiz question="Qual a função do import _ github.com/jackc/pgx/v5/stdlib?" options={["Executar o init do pacote, que registra o driver pgx no database/sql","Importar o pacote sem baixar o código","Desativar o pool de conexões","Permitir que o sqlc gere código para o PostgreSQL"]} answer={0} explanation="O main não usa nenhum identificador do pacote, mas precisa do efeito colateral do init, que registra o driver com o nome pgx usado em sql.Open." />
+
+## Base no CodeForge
+
+- [Go: Servidor HTTP com chi, CORS e respostas JSON](/learn/carreira-go/go-servidor-http-chi-json): o servidor que este capítulo conecta ao banco.
+- [Go: Usuários, chaves de API e middleware de autenticação](/learn/carreira-go/go-chaves-api-middleware-autenticacao): o próximo passo, a partir da migração 002.
+- [Tipos e restrições](/learn/sql/tipos-e-restricoes): `UUID`, `TIMESTAMP`, `NOT NULL` e as demais escolhas da migração.
+- [Índices](/learn/sql/indices): o que a chave primária e as restrições `UNIQUE` criam por baixo.
+- [Transações e ACID](/learn/sql/transacoes-e-acid): o que o banco garante a cada `INSERT`.
+- [Injeção de dependência](/learn/lld/injecao-de-dependencia): a ideia por trás da `apiConfig`.
+
+## Referências
+
+- [Pacote database/sql](https://pkg.go.dev/database/sql)
+- [Documentação do sqlc](https://docs.sqlc.dev/)
+- [goose: database migrations](https://pressly.github.io/goose/)
+- [github.com/jackc/pgx/v5/stdlib](https://pkg.go.dev/github.com/jackc/pgx/v5/stdlib)
+- [Documentação do PostgreSQL 17](https://www.postgresql.org/docs/17/)

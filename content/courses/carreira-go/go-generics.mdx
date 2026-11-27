@@ -1,0 +1,379 @@
+---
+title: "Go: Generics e restrições de tipo"
+kind: lesson
+---
+
+Go é estaticamente tipado: uma função que pagina `[]rss.Post` não aceita `[]rss.Feed`, mesmo que o corpo seja idêntico. Antes do Go 1.18 havia duas saídas, ambas ruins. Ou você copiava a função para cada tipo, multiplicando código que precisa ser corrigido em vários lugares, ou escrevia a função com `interface{}` e convertia o resultado de volta com type assertion, trocando um erro de compilação por um `panic` em produção. Generics (parâmetros de tipo) resolvem isso: a função é escrita uma vez, e o compilador garante que o tipo que sai é o mesmo que entrou.
+
+No `agregador`, o cache do capítulo anterior só guarda `[]rss.Post`, e as funções de filtrar e paginar posts estão presas a esse tipo. Aqui elas viram genéricas: um `cache[K, V]` protegido por mutex que serve para qualquer chave e valor, e funções `filtrar`, `paginar` e `agruparPor` que funcionam para posts, feeds e o que vier depois. No fim, um passeio pelos provérbios do Go, que explicam por que a linguagem demorou tanto para ganhar generics e como usá-los com moderação.
+
+**Você vai aprender:**
+
+- Escrever funções com parâmetros de tipo e entender a inferência de tipos
+- Restringir parâmetros de tipo com interfaces de métodos, conjuntos de tipos, `comparable` e `cmp.Ordered`
+- Criar tipos genéricos, como um cache com chave e valor parametrizados
+- Usar interfaces com parâmetros de tipo e os pacotes genéricos `slices` e `maps`
+- Decidir quando generics ajudam e quando uma interface comum é melhor
+
+## O problema: a mesma lógica para tipos diferentes
+
+Dividir uma slice ao meio não depende do que há dentro dela:
+
+```go
+func dividirPosts(s []rss.Post) ([]rss.Post, []rss.Post) {
+	meio := len(s) / 2
+	return s[:meio], s[meio:]
+}
+```
+
+Para fazer o mesmo com feeds, sem generics, você copia a função trocando o tipo. A alternativa com `[]any` (nome moderno de `interface{}`) aceita qualquer slice, mas obriga quem chama a converter cada elemento de volta, e um erro de tipo só aparece em tempo de execução. Com um parâmetro de tipo:
+
+```go
+func dividir[T any](s []T) ([]T, []T) {
+	meio := len(s) / 2
+	return s[:meio], s[meio:]
+}
+
+primeiros, resto := dividir(posts) // T = rss.Post, inferido
+a, b := dividir([]int{1, 2, 3, 4}) // T = int
+```
+
+Os colchetes depois do nome declaram o parâmetro de tipo `T`, e `any` é a **restrição**: qualquer tipo serve. Como `T` aparece na entrada e na saída, o compilador sabe que, se entra `[]rss.Post`, saem dois `[]rss.Post`. Na chamada você quase nunca escreve o tipo: ele é **inferido** dos argumentos. Quando não dá para inferir (por exemplo, quando o tipo só aparece no retorno), você o passa explicitamente: `dividir[rss.Post](nil)`.
+
+## Funções genéricas para o agregador
+
+```go
+// generico.go
+package main
+
+// filtrar devolve os itens para os quais manter devolve true.
+func filtrar[T any](itens []T, manter func(T) bool) []T {
+	var saida []T
+	for _, item := range itens {
+		if manter(item) {
+			saida = append(saida, item)
+		}
+	}
+	return saida
+}
+
+// paginar devolve a página (começando em 1) com até tamanho itens.
+func paginar[T any](itens []T, pagina, tamanho int) []T {
+	if pagina < 1 || tamanho < 1 {
+		return nil
+	}
+	inicio := (pagina - 1) * tamanho
+	if inicio >= len(itens) {
+		return nil
+	}
+	fim := min(inicio+tamanho, len(itens))
+	return itens[inicio:fim]
+}
+
+// ultimo devolve o último item, ou o valor zero de T e false se não houver.
+func ultimo[T any](itens []T) (T, bool) {
+	if len(itens) == 0 {
+		var zero T
+		return zero, false
+	}
+	return itens[len(itens)-1], true
+}
+
+// agruparPor separa os itens pela chave calculada por chave.
+func agruparPor[T any, K comparable](itens []T, chave func(T) K) map[K][]T {
+	grupos := make(map[K][]T)
+	for _, item := range itens {
+		k := chave(item)
+		grupos[k] = append(grupos[k], item)
+	}
+	return grupos
+}
+```
+
+`var zero T` é o jeito de obter o valor zero de um tipo que você não conhece: `0` para números, `""` para strings, `nil` para ponteiros e slices, uma struct com campos zerados para structs. A guarda em `ultimo` evita o `panic` de índice fora dos limites numa slice vazia.
+
+`agruparPor` tem dois parâmetros de tipo, e `K` usa a restrição `comparable`: chaves de map precisam suportar `==`, então `any` não serviria (o compilador recusaria `map[K][]T`). No `main`:
+
+```go
+// main.go (trecho)
+recentes := filtrar(posts, func(p rss.Post) bool {
+	return time.Since(p.PublicadoEm) < 24*time.Hour
+})
+fmt.Println(len(recentes), "posts nas últimas 24h")
+
+for i, p := range paginar(recentes, 1, 5) {
+	fmt.Printf("%d. %s\n", i+1, p.Titulo)
+}
+
+porFeed := agruparPor(posts, func(p rss.Post) string { return p.FeedURL })
+for feedURL, ps := range porFeed {
+	fmt.Printf("%s: %d posts\n", feedURL, len(ps))
+}
+
+if p, ok := ultimo(posts); ok {
+	fmt.Println("mais antigo:", p.Titulo)
+}
+```
+
+<Callout type="warning" title="paginar devolve uma janela, não uma cópia">
+`itens[inicio:fim]` compartilha o array de `itens`. Se quem chamou fizer `append` na página, pode sobrescrever o item seguinte da slice original, a mesma armadilha do capítulo de slices. Se a página vai ser modificada, devolva uma cópia com `slices.Clone(itens[inicio:fim])` ou limite a capacidade com `itens[inicio:fim:fim]`, que força o `append` a alocar um array novo.
+</Callout>
+
+## Restrições: o que o tipo precisa saber fazer
+
+Com `any`, o corpo da função não pode fazer nada específico com um `T`: só guardar, copiar e devolver. Para chamar um método ou usar um operador, a restrição precisa garantir que o tipo suporta aquilo. Restrições são interfaces.
+
+**Restrição por método.** Qualquer interface comum serve como restrição. `rss.Feed` já tem um método `Resumo() string` desde o capítulo de structs; acrescente um a `rss.Post`, se ainda não existir:
+
+```go
+// internal/rss/post.go (acrescente)
+func (p Post) Resumo() string {
+	return fmt.Sprintf("%s (%s)", p.Titulo, p.PublicadoEm.Format("02/01/2006"))
+}
+```
+
+```go
+// generico.go (continuação)
+type resumivel interface {
+	Resumo() string
+}
+
+func listarResumos[T resumivel](itens []T) string {
+	var b strings.Builder
+	for _, item := range itens {
+		b.WriteString("- ")
+		b.WriteString(item.Resumo())
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+```
+
+(Acrescente `"strings"` aos imports.) Por que não receber `[]resumivel` direto? Porque um `[]rss.Post` não é um `[]resumivel`: o Go não converte slices de um tipo para slices de interface, e você teria de copiar elemento por elemento. Com o parâmetro de tipo, `listarResumos(posts)` e `listarResumos(feeds)` funcionam sem conversão.
+
+**Restrição por conjunto de tipos.** Operadores como `+` e `<` não são métodos, então uma interface de métodos não os expressa. Para isso existe a lista de tipos, com `|`:
+
+```go
+type numero interface {
+	~int | ~int64 | ~float64
+}
+
+func somar[T numero](valores []T) T {
+	var total T
+	for _, v := range valores {
+		total += v
+	}
+	return total
+}
+
+type pontuacao float64
+
+somar([]int{3, 5, 8})                 // 16
+somar([]pontuacao{1.5, 2.5})           // 4, com tipo pontuacao
+```
+
+O til em `~float64` significa "qualquer tipo cujo tipo subjacente é `float64`", o que inclui `pontuacao`. Sem o til, só o próprio `float64` seria aceito. Uma interface com lista de tipos só pode ser usada como restrição, nunca como tipo de variável. Use quando você sabe exatamente quais tipos devem satisfazê-la; não use para fugir de declarar métodos.
+
+A biblioteca padrão já traz as restrições mais comuns: `comparable` (embutida, tipos que suportam `==`) e `cmp.Ordered` (inteiros, floats e strings, tudo que suporta `<`). Com ela, um "maior por critério" fica assim:
+
+```go
+func maiorPor[T any, K cmp.Ordered](itens []T, chave func(T) K) (T, bool) {
+	if len(itens) == 0 {
+		var zero T
+		return zero, false
+	}
+	melhor := itens[0]
+	for _, item := range itens[1:] {
+		if chave(item) > chave(melhor) {
+			melhor = item
+		}
+	}
+	return melhor, true
+}
+
+maisSeguido, _ := maiorPor(feeds, func(f rss.Feed) int { return f.Seguidores })
+```
+
+## Tipos genéricos: o cache para qualquer coisa
+
+Structs também podem ter parâmetros de tipo. O cache do capítulo anterior, que só guardava `[]rss.Post` por URL, vira:
+
+```go
+// cache.go
+package main
+
+import "sync"
+
+// cache é um map protegido por RWMutex, seguro para uso concorrente.
+type cache[K comparable, V any] struct {
+	mu    sync.RWMutex
+	itens map[K]V
+}
+
+func novoCache[K comparable, V any]() *cache[K, V] {
+	return &cache[K, V]{itens: make(map[K]V)}
+}
+
+func (c *cache[K, V]) Obter(chave K) (V, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	v, ok := c.itens[chave]
+	return v, ok
+}
+
+func (c *cache[K, V]) Guardar(chave K, valor V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.itens[chave] = valor
+}
+
+func (c *cache[K, V]) Tamanho() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.itens)
+}
+```
+
+Como `K` e `V` só aparecem no retorno de `novoCache`, não há o que inferir: a criação passa os tipos explicitamente.
+
+```go
+postsPorFeed := novoCache[string, []rss.Post]()
+feedsPorNome := novoCache[string, rss.Feed]()
+```
+
+Troque `cacheFeeds` por `cache[string, []rss.Post]` em `baixarComEstatisticas` (o parâmetro passa a ser `cache *cache[string, []rss.Post]`; renomeie-o para `c` para não esconder o tipo) e apague a struct antiga. Os métodos têm o mesmo nome, então o corpo da função não muda.
+
+<Callout type="warning" title="Métodos não têm parâmetros de tipo próprios">
+Um método pode usar os parâmetros do seu tipo (`K` e `V` acima), mas não pode declarar novos: `func (c *cache[K, V]) Mapear[R any](...)` não compila. Quando precisar de um tipo extra, escreva uma função comum: `func mapearCache[K comparable, V, R any](c *cache[K, V], f func(V) R) map[K]R`.
+</Callout>
+
+## Interfaces com parâmetros de tipo
+
+Uma interface também pode ser parametrizada. Isso permite descrever "algo que fornece itens de algum tipo" sem fixar o tipo:
+
+```go
+// fontes.go
+package main
+
+import "errors"
+
+type provedor[T any] interface {
+	Listar() ([]T, error)
+}
+
+// coletar junta os itens de todos os provedores; os erros são
+// acumulados com errors.Join em vez de interromper a coleta.
+func coletar[T any](provedores ...provedor[T]) ([]T, error) {
+	var (
+		todos []T
+		erros []error
+	)
+	for _, p := range provedores {
+		itens, err := p.Listar()
+		if err != nil {
+			erros = append(erros, err)
+			continue
+		}
+		todos = append(todos, itens...)
+	}
+	return todos, errors.Join(erros...)
+}
+
+// listaFixa é um provedor em memória, útil em testes.
+type listaFixa[T any] []T
+
+func (l listaFixa[T]) Listar() ([]T, error) { return l, nil }
+```
+
+```go
+posts, err := coletar[rss.Post](
+	listaFixa[rss.Post](postsDoBlog),
+	listaFixa[rss.Post](postsDoPodcast),
+)
+```
+
+`errors.Join` com uma lista vazia devolve `nil`, então `err` só não é nulo se algum provedor falhou. É a versão genérica da interface `Fonte` da Base: a mesma ideia serve para posts, feeds ou usuários.
+
+## Os pacotes slices e maps
+
+Boa parte do que você escreveria com generics já está na biblioteca padrão. Antes de criar uma função, confira:
+
+```go
+slices.Contains(urls, "https://go.dev/blog/feed.atom")
+i := slices.IndexFunc(feeds, func(f rss.Feed) bool { return f.Nome == "Blog do Go" })
+slices.SortFunc(posts, func(a, b rss.Post) int { return b.PublicadoEm.Compare(a.PublicadoEm) })
+copia := slices.Clone(posts)
+
+contagem := map[string]int{"go.dev": 3, "exemplo.com": 5}
+dominios := slices.Sorted(maps.Keys(contagem)) // [exemplo.com go.dev]
+```
+
+Desde o Go 1.23, `maps.Keys` devolve um iterador, não uma slice; `slices.Sorted` e `slices.Collect` o transformam em slice. Escrever o seu próprio `contem` ou `chaves` em código novo é sinal de que a biblioteca padrão não foi consultada.
+
+## Quando usar (e quando não usar)
+
+- **Use** para estruturas de dados e algoritmos que não se importam com o tipo: caches, filas, conjuntos, árvores, `filtrar`, `paginar`, `agruparPor`.
+- **Use** quando a alternativa é copiar a mesma função para vários tipos ou usar `any` com type assertions.
+- **Não use** quando o que varia é o comportamento: isso é trabalho de interface comum. Uma função que recebe um `io.Reader` não ganha nada sendo `func ler[R io.Reader](r R)`.
+- **Não use** por antecipação. Escreva a versão concreta; generalize quando o segundo tipo aparecer.
+
+Generics aparecem muito mais em bibliotecas do que em aplicações. Num serviço como o agregador, você vai usar `slices` e `maps` o tempo todo e escrever poucas funções genéricas próprias. Os nomes seguem convenção: `T` para um tipo qualquer, `K` e `V` para chave e valor, `E` para elemento; nomes mais longos quando houver vários parâmetros com papéis diferentes.
+
+## Os provérbios do Go
+
+Generics levaram mais de uma década para chegar porque a filosofia do Go é resistir a recursos novos até que se provem indispensáveis. Menos recursos significam menos para aprender e código de outras pessoas mais fácil de ler. Essa filosofia está resumida nos provérbios de Rob Pike, um dos criadores da linguagem. Os que mais orientam o dia a dia:
+
+- **Não comunique compartilhando memória; compartilhe memória comunicando.** Prefira passar dados entre goroutines por channels a compartilhar variáveis protegidas.
+- **Channels orquestram; mutexes serializam.** Channels expressam o fluxo do programa; mutexes só garantem um acesso por vez.
+- **A interface vazia não diz nada.** `any` não documenta nada sobre o valor; use tipos concretos, interfaces pequenas ou generics.
+- **O estilo do gofmt não é o favorito de ninguém, mas o gofmt é o favorito de todos.** Todo código Go tem a mesma cara, e ninguém discute formatação em code review.
+- **Um pouco de cópia é melhor que um pouco de dependência.** Três funções copiadas custam menos que um módulo inteiro para mantê-las.
+- **Claro é melhor que esperto.** Código é lido por pessoas muito mais vezes do que é escrito.
+- **Erros são valores.** Eles são retornados e tratados como qualquer outro valor, sem mecanismo especial.
+- **Documentação é para usuários.** Comentários e docs explicam como usar o pacote; o código em si deve ser claro o bastante para quem o mantém.
+
+## O que esta versão ainda não faz
+
+O agregador agora tem concorrência segura e utilitários genéricos, mas continua sendo um programa de terminal que roda, imprime e termina. Ninguém consegue consultar os posts de fora dele. O próximo capítulo cobre o que você precisa saber de HTTP para transformá-lo em serviço: métodos, status, headers, JSON, REST, CORS e o cliente HTTP do Go, que troca a espera simulada por downloads de verdade.
+
+## Na entrevista
+
+**O que são generics em Go e qual problema resolvem?** São parâmetros de tipo em funções e tipos. Permitem escrever uma vez código que não depende do tipo concreto, como estruturas de dados e algoritmos, com verificação em tempo de compilação, sem duplicar código nem usar `any` com type assertions.
+
+**O que é uma restrição de tipo?** Uma interface que limita os tipos aceitos por um parâmetro de tipo. Pode exigir métodos, como `fmt.Stringer`, ou listar tipos, como `~int | ~float64`, o que libera operadores como `+` e `<` no corpo da função.
+
+**Para que serve o til em ~int?** Para aceitar qualquer tipo cujo tipo subjacente é `int`, incluindo tipos nomeados como `type Seguidores int`. Sem o til, só o próprio `int` satisfaz a restrição.
+
+**Qual a diferença entre any e comparable?** `any` aceita qualquer tipo, mas não permite comparar valores com `==`. `comparable` aceita só tipos comparáveis, e é exigida, por exemplo, para chaves de map.
+
+**Quando você prefere uma interface comum a generics?** Quando o que varia é o comportamento, e não o tipo dos dados guardados. Se a função só chama métodos do parâmetro, uma interface comum resolve com menos complexidade.
+
+## Pratique
+
+1. Escreva `mapear[T, U any](itens []T, conv func(T) U) []U` e use-a para extrair os títulos de uma slice de posts.
+2. Acrescente ao `cache[K, V]` o método `Remover(chave K)` e uma função `chavesOrdenadas[K cmp.Ordered, V any](c *cache[K, V]) []K`. Rode com `-race` acessando o cache de várias goroutines.
+3. Crie `type Seguidores int`, mude o campo `rss.Feed.Seguidores` para esse tipo e use `somar` para totalizar os seguidores. Teste com e sem o til na restrição `numero`.
+4. Reescreva `paginar` para devolver também o total de páginas: `func paginar[T any](itens []T, pagina, tamanho int) ([]T, int)`.
+5. Escreva um `conjunto[T comparable]` com `Adicionar`, `Contem` e `Tamanho`, baseado em `map[T]struct{}`, e use-o para descartar posts com URL repetida.
+
+<Quiz question="Por que a função agruparPor declara K comparable em vez de K any?" options={["Porque comparable é mais rápido em tempo de execução","Porque K é usado como chave de map, e chaves precisam suportar ==","Porque any não pode aparecer junto de outro parâmetro de tipo","Porque comparable permite usar o operador <"]} answer={1} explanation="Chaves de map precisam ser comparáveis com ==. Com any, o compilador recusa map[K][]T. Já o operador < exige cmp.Ordered, não comparable." />
+
+<Quiz question="O que a restrição ~float64 aceita?" options={["Apenas float64","float32 e float64","Qualquer tipo cujo tipo subjacente é float64, como type pontuacao float64","Qualquer tipo numérico"]} answer={2} explanation="O til amplia a restrição para todos os tipos com o mesmo tipo subjacente. Sem ele, um tipo nomeado como pontuacao não satisfaria a restrição." />
+
+<Quiz question="Qual destas declarações não compila em Go?" options={["func (c *cache[K, V]) Mapear[R any](f func(V) R) map[K]R","func dividir[T any](s []T) ([]T, []T)","type conjunto[T comparable] map[T]bool","func somar[T numero](v []T) T"]} answer={0} explanation="Métodos podem usar os parâmetros de tipo do receiver, mas não podem declarar parâmetros próprios. A saída é uma função genérica comum que recebe o cache como argumento." />
+
+## Base no CodeForge
+
+- [Go: Mutexes e o pacote sync](/learn/carreira-go/go-mutex-pacote-sync): de onde vem o cache que este capítulo generaliza.
+- [HTTP e fundamentos da web para o back-end em Go](/learn/carreira-go/http-fundamentos-web-back-end-go): o próximo passo do agregador.
+- [Generics](/learn/go/generics): o mesmo tema do ângulo de entrevista.
+- [Interfaces](/learn/go/interfaces): quando uma interface comum resolve melhor que generics.
+- [Código limpo](/learn/lld/codigo-limpo): o "claro é melhor que esperto" aplicado ao design.
+
+## Referências
+
+- [Tutorial: Getting started with generics](https://go.dev/doc/tutorial/generics)
+- [An Introduction To Generics](https://go.dev/blog/intro-generics)
+- [When To Use Generics](https://go.dev/blog/when-generics)
+- [Pacote slices](https://pkg.go.dev/slices)
+- [Go Proverbs](https://go-proverbs.github.io/)

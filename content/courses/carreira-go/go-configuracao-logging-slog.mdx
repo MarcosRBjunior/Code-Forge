@@ -1,0 +1,448 @@
+---
+title: "Go: Configuração por ambiente e logging estruturado com slog"
+kind: lesson
+---
+
+O mesmo binário do `agregador` precisa rodar no seu notebook, no CI e em produção, com banco, porta, nível de log e intervalo do scraper diferentes em cada lugar. Hoje essas escolhas estão espalhadas: `os.Getenv` no `main`, constantes no scraper, um `10` e um `time.Minute` soltos na chamada de `iniciarScraping`. Pior: um `SCRAPER_INTERVALO=1x` digitado errado só aparece quando alguém percebe que os posts pararam de chegar. Configuração precisa ser lida num lugar só, validada na partida e falhar alto quando está errada.
+
+O log tem um problema parecido. `log.Printf("scraper: buscando %s: %v", ...)` é legível para um humano olhando um terminal, mas inútil para uma ferramenta que precisa responder "quantos 500 a rota de posts deu na última hora?" ou "mostre todas as linhas da requisição que o cliente reclamou". Aqui o `agregador` ganha o pacote `internal/config`, troca o `log` pelo `log/slog` da biblioteca padrão (JSON em produção, texto no desenvolvimento) e um middleware que registra cada requisição com request ID, status e duração.
+
+**Você vai aprender:**
+
+- Ler configuração de variáveis de ambiente com tipos, padrões e validação, só com a biblioteca padrão
+- Reunir todos os erros de configuração numa mensagem só com `errors.Join`
+- Usar `log/slog`: níveis, atributos, handlers JSON e texto, `With` e `LogAttrs`
+- Esconder segredos dos logs com `slog.LogValuer`
+- Escrever um middleware de log com request ID, status, bytes e duração
+
+## Configuração como variáveis de ambiente
+
+A recomendação do método twelve-factor, seguida pela maioria das plataformas (Docker, Kubernetes, Azure Container Apps, Heroku), é guardar a configuração no **ambiente**, não no código nem em arquivos versionados. A mesma imagem roda em todo lugar; muda só o ambiente. O `.env` com `godotenv` continua útil, mas só como conveniência local: em produção as variáveis vêm da plataforma, e o arquivo nem existe.
+
+Três regras guiam o pacote de configuração:
+
+- **Um único ponto de leitura.** Nenhum outro pacote chama `os.Getenv`. Quem precisa de uma configuração recebe o valor, já tipado, pelo construtor.
+- **Validação na partida.** Um valor inválido derruba o processo antes de ele aceitar a primeira requisição, com uma mensagem que diz qual variável e por quê.
+- **Todos os erros de uma vez.** Corrigir uma variável, subir, descobrir a próxima e repetir é uma tortura no deploy. `errors.Join` acumula a lista.
+
+Bibliotecas como `caarlos0/env` e `kelseyhightower/envconfig` fazem isso com tags de struct, e a Viper acrescenta arquivos e recarga. Para uma dúzia de variáveis, a biblioteca padrão resolve em menos de cem linhas, sem mágica de reflexão:
+
+```go
+// internal/config/config.go
+package config
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Ambiente string
+
+const (
+	Desenvolvimento Ambiente = "desenvolvimento"
+	Producao        Ambiente = "producao"
+)
+
+type Config struct {
+	Ambiente            Ambiente
+	Porta               string
+	DBURL               string
+	NivelLog            slog.Level
+	CORSOrigens         []string
+	ScraperConcorrencia int
+	ScraperIntervalo    time.Duration
+	TempoDesligamento   time.Duration
+}
+
+// Carregar lê a configuração do ambiente do processo.
+func Carregar() (Config, error) {
+	return carregarDe(os.LookupEnv)
+}
+
+// carregarDe recebe a função de leitura, para os testes não mexerem no ambiente real.
+func carregarDe(ler func(string) (string, bool)) (Config, error) {
+	l := &leitor{ler: ler}
+	cfg := Config{
+		Ambiente:            Ambiente(l.texto("AMBIENTE", string(Desenvolvimento))),
+		Porta:               l.texto("PORT", "8080"),
+		DBURL:               l.obrigatorio("DB_URL"),
+		NivelLog:            converter(l, "LOG_NIVEL", slog.LevelInfo, nivelLog, "DEBUG, INFO, WARN ou ERROR"),
+		CORSOrigens:         l.lista("CORS_ORIGENS", []string{"http://localhost:5173"}),
+		ScraperConcorrencia: converter(l, "SCRAPER_CONCORRENCIA", 10, strconv.Atoi, "um inteiro"),
+		ScraperIntervalo:    converter(l, "SCRAPER_INTERVALO", time.Minute, time.ParseDuration, "como 30s ou 5m"),
+		TempoDesligamento:   converter(l, "TEMPO_DESLIGAMENTO", 20*time.Second, time.ParseDuration, "como 30s ou 5m"),
+	}
+
+	if cfg.Ambiente != Desenvolvimento && cfg.Ambiente != Producao {
+		l.falhar("AMBIENTE", "use desenvolvimento ou producao, não %q", cfg.Ambiente)
+	}
+	if cfg.ScraperConcorrencia < 1 || cfg.ScraperConcorrencia > 100 {
+		l.falhar("SCRAPER_CONCORRENCIA", "deve estar entre 1 e 100")
+	}
+	if cfg.ScraperIntervalo < 10*time.Second {
+		l.falhar("SCRAPER_INTERVALO", "mínimo de 10s para não sobrecarregar os sites")
+	}
+	return cfg, errors.Join(l.erros...)
+}
+
+type leitor struct {
+	ler   func(string) (string, bool)
+	erros []error
+}
+
+func (l *leitor) falhar(chave, formato string, args ...any) {
+	l.erros = append(l.erros, fmt.Errorf("%s: %s", chave, fmt.Sprintf(formato, args...)))
+}
+
+func (l *leitor) valor(chave string) (string, bool) {
+	v, ok := l.ler(chave)
+	v = strings.TrimSpace(v)
+	return v, ok && v != ""
+}
+
+func (l *leitor) texto(chave, padrao string) string {
+	if v, ok := l.valor(chave); ok {
+		return v
+	}
+	return padrao
+}
+
+func (l *leitor) obrigatorio(chave string) string {
+	v, ok := l.valor(chave)
+	if !ok {
+		l.falhar(chave, "obrigatória")
+	}
+	return v
+}
+
+func (l *leitor) lista(chave string, padrao []string) []string {
+	v, ok := l.valor(chave)
+	if !ok {
+		return padrao
+	}
+	var itens []string
+	for item := range strings.SplitSeq(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			itens = append(itens, item)
+		}
+	}
+	return itens
+}
+
+// converter é genérica: serve para int, time.Duration, slog.Level e o que vier.
+// Métodos não podem ter parâmetros de tipo, por isso ela é uma função.
+func converter[T any](l *leitor, chave string, padrao T, conv func(string) (T, error), esperado string) T {
+	v, ok := l.valor(chave)
+	if !ok {
+		return padrao
+	}
+	resultado, err := conv(v)
+	if err != nil {
+		l.falhar(chave, "%q inválido, use %s", v, esperado)
+		return padrao
+	}
+	return resultado
+}
+
+func nivelLog(v string) (slog.Level, error) {
+	var nivel slog.Level
+	err := nivel.UnmarshalText([]byte(v))
+	return nivel, err
+}
+```
+
+`carregarDe` recebe a função de leitura em vez de chamar `os.LookupEnv` direto, e por isso o teste não precisa de `t.Setenv` nem corre o risco de vazar variáveis entre testes:
+
+```go
+// internal/config/config_test.go
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestCarregarAcumulaErros(t *testing.T) {
+	amb := map[string]string{"SCRAPER_INTERVALO": "1x", "SCRAPER_CONCORRENCIA": "0"}
+	_, err := carregarDe(func(chave string) (string, bool) {
+		v, ok := amb[chave]
+		return v, ok
+	})
+	if err == nil {
+		t.Fatal("esperava erro de configuração")
+	}
+	for _, trecho := range []string{"DB_URL", "SCRAPER_INTERVALO", "SCRAPER_CONCORRENCIA"} {
+		if !strings.Contains(err.Error(), trecho) {
+			t.Errorf("erro deveria citar %s:\n%v", trecho, err)
+		}
+	}
+}
+```
+
+Se o `DB_URL` faltar e o intervalo estiver errado, a partida mostra as duas linhas juntas, uma por variável, antes de abrir qualquer conexão.
+
+<Callout type="tip" title="Padrões seguros, não padrões convenientes">
+O padrão de cada variável deve ser o valor certo para o desenvolvimento local **e** inofensivo se esquecido em produção. Porta 8080 e intervalo de um minuto passam nesse teste. Uma URL de banco ou um segredo, não: se `DB_URL` tivesse padrão apontando para `localhost`, um deploy sem a variável subiria "funcionando" e falharia na primeira consulta. Por isso ela é obrigatória.
+</Callout>
+
+## log/slog em cinco minutos
+
+O `log/slog` (Go 1.21) é o logger estruturado da biblioteca padrão. Cada linha tem um nível, uma mensagem fixa e atributos chave-valor:
+
+```go
+// exemplo isolado
+slog.Info("feed buscado", "url", feed.Url, "posts", 12, "duracao", 340*time.Millisecond)
+slog.Warn("feed lento", slog.String("url", feed.Url), slog.Duration("duracao", d))
+slog.Error("falha ao salvar post", "erro", err)
+```
+
+A mensagem é constante ("feed buscado"), e o que varia vai nos atributos. É isso que permite contar e filtrar: a ferramenta agrupa pela mensagem e filtra por `url` ou `status`, sem expressões regulares sobre texto livre. A forma com `slog.String`, `slog.Int` e afins é mais verbosa, mas o compilador confere os tipos; a forma alternada chave, valor é mais curta, e o `go vet` (verificação `slog`) acusa pares desencontrados, que de outro modo apareceriam como `!BADKEY` no log.
+
+Quem decide o formato é o **handler**. Com o mesmo código, o `TextHandler` produz linhas legíveis para o terminal e o `JSONHandler` produz uma linha JSON por evento, que Loki, Elasticsearch, CloudWatch e Azure Monitor indexam sem configuração:
+
+```go
+// logger.go
+package main
+
+import (
+	"log/slog"
+	"os"
+
+	"github.com/seu-usuario/agregador/internal/config"
+)
+
+func novoLogger(cfg config.Config) *slog.Logger {
+	opcoes := &slog.HandlerOptions{Level: cfg.NivelLog}
+	var handler slog.Handler
+	if cfg.Ambiente == config.Producao {
+		handler = slog.NewJSONHandler(os.Stdout, opcoes)
+	} else {
+		handler = slog.NewTextHandler(os.Stdout, opcoes)
+	}
+	return slog.New(handler).With(slog.String("servico", "agregador"))
+}
+```
+
+```bash
+# desenvolvimento (TextHandler)
+time=2026-11-27T10:15:02.114-03:00 level=INFO msg="feed buscado" servico=agregador url=https://go.dev/blog/feed.atom posts=12
+
+# produção (JSONHandler)
+{"time":"2026-11-27T13:15:02.114Z","level":"INFO","msg":"feed buscado","servico":"agregador","url":"https://go.dev/blog/feed.atom","posts":12}
+```
+
+`logger.With(...)` devolve um logger filho que acrescenta atributos a todas as linhas, e é o que você usa para carimbar o serviço, o feed sendo processado ou o request ID. Os logs vão para a saída padrão, nunca para arquivo: capturar, rotacionar e enviar é trabalho da plataforma.
+
+Chamar `slog.SetDefault(logger)` no `main` tem um efeito extra útil: as chamadas antigas de `log.Printf` que ainda existirem (inclusive em bibliotecas) passam pelo mesmo handler, com nível INFO. A migração pode ser gradual.
+
+<Callout type="warning" title="Segredos não entram no log">
+A `DB_URL` contém a senha do banco, e logar a configuração na partida é tentador. A saída é implementar `slog.LogValuer` no tipo: o handler chama `LogValue()` e registra o que ele devolver. O mesmo vale para o header `Authorization`, chaves de API e, no próximo capítulo, senhas e tokens. Corpos de requisição também ficam fora: podem trazer dados pessoais e são grandes demais para o log.
+</Callout>
+
+```go
+// internal/config/config.go (continuação)
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("ambiente", string(c.Ambiente)),
+		slog.String("porta", c.Porta),
+		slog.String("db_url", "[oculto]"),
+		slog.String("nivel_log", c.NivelLog.String()),
+		slog.Int("scraper_concorrencia", c.ScraperConcorrencia),
+		slog.Duration("scraper_intervalo", c.ScraperIntervalo),
+	)
+}
+```
+
+## Middleware de log de requisição
+
+Registrar cada requisição numa linha, com método, caminho, status e duração, é o primeiro instrumento de observabilidade de qualquer API. O status é o desafio: o handler o escreve no `http.ResponseWriter`, e o middleware não tem como lê-lo depois. A solução padrão é embrulhar o `ResponseWriter` num tipo que anota o que passa por ele:
+
+```go
+// middleware_log.go
+package main
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type respostaComStatus struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (r *respostaComStatus) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *respostaComStatus) Write(b []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK // Write sem WriteHeader implica 200
+	}
+	n, err := r.ResponseWriter.Write(b)
+	r.bytes += n
+	return n, err
+}
+
+// Unwrap deixa o http.ResponseController alcançar o writer original (Flush, prazos).
+func (r *respostaComStatus) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+type chaveLogger struct{}
+
+func comLogger(ctx context.Context, logger *slog.Logger) context.Context {
+	return context.WithValue(ctx, chaveLogger{}, logger)
+}
+
+// loggerDe devolve o logger da requisição, já com o request_id.
+func loggerDe(ctx context.Context) *slog.Logger {
+	if logger, ok := ctx.Value(chaveLogger{}).(*slog.Logger); ok {
+		return logger
+	}
+	return slog.Default()
+}
+
+func middlewareLog(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inicio := time.Now()
+
+			requestID := r.Header.Get("X-Request-ID")
+			if requestID == "" || len(requestID) > 64 {
+				requestID = uuid.NewString()
+			}
+			w.Header().Set("X-Request-ID", requestID)
+
+			logReq := logger.With(slog.String("request_id", requestID))
+			ctx := comLogger(r.Context(), logReq)
+			rw := &respostaComStatus{ResponseWriter: w}
+
+			next.ServeHTTP(rw, r.WithContext(ctx))
+
+			if rw.status == 0 {
+				rw.status = http.StatusOK
+			}
+			nivel := slog.LevelInfo
+			switch {
+			case rw.status >= 500:
+				nivel = slog.LevelError
+			case rw.status >= 400:
+				nivel = slog.LevelWarn
+			}
+			logReq.LogAttrs(ctx, nivel, "requisição",
+				slog.String("metodo", r.Method),
+				slog.String("caminho", r.URL.Path),
+				slog.Int("status", rw.status),
+				slog.Int("bytes", rw.bytes),
+				slog.Duration("duracao", time.Since(inicio)),
+				slog.String("ip", r.RemoteAddr),
+			)
+		})
+	}
+}
+```
+
+O que cada peça faz:
+
+- **Request ID.** Se um proxy ou o cliente mandou `X-Request-ID`, ele é reaproveitado (com limite de tamanho, porque é entrada externa); senão, nasce um UUID. O ID volta no header da resposta, e o cliente pode citá-lo ao reclamar de um erro.
+- **Logger no contexto.** O logger filho, já com o `request_id`, viaja em `r.Context()` com uma chave de tipo próprio, o padrão de valores no contexto do capítulo anterior. Qualquer handler chama `loggerDe(r.Context())` e suas linhas saem com o mesmo ID da linha de acesso.
+- **Nível pelo status.** 5xx é ERROR (alguém precisa olhar), 4xx é WARN (o cliente errou), o resto é INFO. Alertas podem ser feitos só sobre ERROR.
+- **`LogAttrs`.** É a forma de menor custo do slog: os atributos já tipados não passam por `any`, o que importa num caminho executado a cada requisição.
+
+O middleware entra no topo do roteador, com `roteador.Use(middlewareLog(logger))` antes do CORS, para registrar inclusive as requisições que o CORS rejeita. No CORS, `AllowedOrigins` passa a vir de `cfg.CORSOrigens`, e `X-Request-ID` entra em `AllowedHeaders` e `ExposedHeaders` para o front-end poder ler o ID.
+
+<Callout type="warning" title="Embrulhar o ResponseWriter esconde interfaces">
+O `http.ResponseWriter` concreto do servidor também implementa `http.Flusher` e outros recursos. O seu tipo só implementa os métodos que declara, então `w.(http.Flusher)` passa a falhar dentro dos handlers, o que quebra respostas em streaming. O método `Unwrap() http.ResponseWriter` resolve para quem usa `http.NewResponseController(w).Flush()`, que segue a cadeia. Se preferir não manter esse código, o `middleware.WrapResponseWriter` do chi faz o mesmo trabalho.
+</Callout>
+
+O `responderErroInterno` do capítulo anterior passa a usar o logger da requisição, e o erro completo sai com o request ID:
+
+```go
+// erros.go (atualizado)
+func responderErroInterno(w http.ResponseWriter, r *http.Request, err error) {
+	loggerDe(r.Context()).Error("erro interno", slog.Any("erro", err))
+	responderErro(w, http.StatusInternalServerError, "erro interno do servidor")
+}
+```
+
+## O main com configuração e logger
+
+```go
+// main.go (trecho de executar)
+if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	return fmt.Errorf("lendo .env: %w", err) // existe, mas está malformado
+}
+cfg, err := config.Carregar()
+if err != nil {
+	return fmt.Errorf("configuração inválida:\n%w", err)
+}
+logger := novoLogger(cfg)
+slog.SetDefault(logger)
+logger.Info("iniciando", slog.Any("config", cfg)) // LogValue esconde a DB_URL
+
+// ... abre o banco e monta o servidor como antes, com Addr: ":" + cfg.Porta
+
+wg.Go(func() {
+	iniciarScraping(ctx, apiCfg.DB, logger.With(slog.String("componente", "scraper")),
+		cfg.ScraperConcorrencia, cfg.ScraperIntervalo)
+})
+```
+
+`iniciarScraping` ganha o parâmetro `logger *slog.Logger` logo depois do `db`, e as mensagens do scraper viram eventos com atributos: `logger.Warn("falha ao buscar feed", slog.String("url", feed.Url), slog.Any("erro", err))`. O `.env` agora é opcional de verdade: arquivo ausente é normal (produção), arquivo malformado é erro. O `TempoDesligamento` da configuração substitui os 20 segundos fixos do `Shutdown`.
+
+## O que esta versão ainda não faz
+
+O `agregador` agora sabe onde está rodando e conta o que acontece, mas qualquer pessoa com a chave de API de outra tem acesso total, a chave fica em texto puro no banco, não há senha nem login, um cliente pode mandar um corpo de 1 GB ou mil requisições por segundo, e o scraper baixa qualquer URL que um usuário cadastrar, inclusive `http://localhost` e o endpoint de metadados da nuvem. O próximo capítulo trata de segurança: senhas com bcrypt, JWT, chave guardada como hash, limites de corpo e de taxa e a proteção contra SSRF.
+
+## Na entrevista
+
+**Por que configurar a aplicação por variáveis de ambiente?** Porque o mesmo artefato (binário ou imagem) roda em qualquer ambiente sem rebuild, e segredos ficam fora do repositório. Plataformas como Kubernetes e Docker injetam variáveis de forma nativa, a partir de ConfigMaps e Secrets.
+
+**O que é logging estruturado?** É registrar eventos como dados (mensagem fixa mais atributos chave-valor, normalmente em JSON) em vez de texto livre. Isso permite filtrar, agregar e correlacionar por campo nas ferramentas de log.
+
+**Para que serve um request ID?** Para ligar todas as linhas de log de uma mesma requisição, inclusive entre serviços quando ele é propagado em headers. Devolvê-lo na resposta permite que o cliente informe o ID ao reportar um erro.
+
+**Como evitar que segredos apareçam no log?** Nunca logar headers de autenticação, corpos e configurações cruas, e implementar `slog.LogValuer` nos tipos sensíveis para que eles se apresentem mascarados. Revisão de código e testes que procuram padrões de segredo na saída completam a proteção.
+
+**Por que o middleware de log precisa embrulhar o ResponseWriter?** Porque o status e o tamanho da resposta são escritos pelo handler diretamente no writer, e não há como lê-los depois. O wrapper intercepta `WriteHeader` e `Write` e guarda esses valores para o middleware registrar.
+
+## Pratique
+
+1. Crie `internal/config` como descrito, com testes table-driven para cada tipo de variável (texto, inteiro, duração, lista, nível) cobrindo valor válido, ausente e inválido.
+2. Faça o middleware registrar também a rota com padrão (`/v1/inscricoes/{inscricaoID}` em vez do ID concreto) usando `chi.RouteContext(r.Context()).RoutePattern()` depois do `next.ServeHTTP`, e explique por que esse campo é melhor para agrupar do que `caminho`.
+3. Escreva um teste para `middlewareLog` com um `slog.NewJSONHandler` escrevendo num `bytes.Buffer`, um handler que responde 418 e a verificação de que a linha tem `status` 418, `level` WARN e um `request_id` não vazio.
+4. Troque todos os `log.Printf` restantes do projeto por chamadas de `slog` com atributos, e confirme com `grep -rn "log\.Print" .` que não sobrou nenhum.
+5. Mude o nível de log sem reiniciar: passe um `*slog.LevelVar` como `Level` nas opções do handler (ele pode ser alterado entre goroutines com segurança) e crie a rota `PUT /admin/log-nivel` protegida por uma variável `ADMIN_TOKEN`, que precisa ser validada pelo `internal/config` quando presente.
+
+<Quiz question="Qual a vantagem de carregarDe receber a função de leitura em vez de chamar os.Getenv?" options={["Deixa a leitura mais rápida","Permite testar com um map, sem alterar o ambiente real do processo","É exigido pelo pacote os","Evita o uso de errors.Join"]} answer={1} explanation="Injetar a função de leitura isola o teste: cada caso monta seu próprio ambiente num map, sem t.Setenv e sem risco de um teste afetar outro." />
+
+<Quiz question="O que slog.SetDefault faz com as chamadas antigas de log.Printf?" options={["Passa a enviá-las pelo handler do slog, com nível INFO","Desativa todas elas","Gera erro de compilação","Envia para um arquivo separado"]} answer={0} explanation="Depois de SetDefault, o logger do pacote log escreve pelo handler do slog. A migração pode ser gradual, e bibliotecas que usam log também ficam no formato estruturado." />
+
+<Quiz question="Por que o wrapper do ResponseWriter implementa Unwrap() http.ResponseWriter?" options={["Para o chi aceitar o middleware","Para evitar cópia do corpo","Para o http.ResponseController alcançar o writer original e usar Flush e prazos","Porque a interface http.ResponseWriter exige"]} answer={2} explanation="O wrapper só implementa os métodos que declara. Com Unwrap, o ResponseController segue a cadeia até o writer original e recupera recursos como Flush e SetWriteDeadline." />
+
+## Base no CodeForge
+
+- [Go: context, timeouts, cancelamento e graceful shutdown](/learn/carreira-go/go-context-timeouts-graceful-shutdown): os valores no contexto que levam o logger até os handlers.
+- [Go: Erros avançados com wrapping, errors.Is e errors.As](/learn/carreira-go/go-erros-avancados-respostas-api): o `responderErroInterno` que agora loga com request ID.
+- [Go: Segurança com senhas, JWT, rate limiting e OWASP](/learn/carreira-go/go-seguranca-jwt-senhas-owasp): o próximo capítulo.
+- [Funções](/learn/go/funcoes): funções como valores, base do `carregarDe` e dos middlewares.
+- [Go: Observabilidade com OpenTelemetry e Prometheus](/learn/carreira-go/go-observabilidade-opentelemetry-prometheus): onde o request ID vira trace ID.
+
+## Referências
+
+- [Structured Logging with slog](https://go.dev/blog/slog)
+- [Pacote log/slog](https://pkg.go.dev/log/slog)
+- [The Twelve-Factor App: Config](https://12factor.net/config)
+- [Pacote net/http: ResponseController](https://pkg.go.dev/net/http#ResponseController)

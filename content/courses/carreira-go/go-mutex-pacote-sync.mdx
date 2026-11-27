@@ -1,0 +1,359 @@
+---
+title: "Go: Mutexes e o pacote sync"
+kind: lesson
+---
+
+Channels resolvem bem o caso em que cada goroutine faz o seu trabalho e devolve um resultado. Mas há dados que são naturalmente compartilhados: um contador de posts por domínio que todas as goroutines atualizam, um cache dos feeds já baixados que vários downloads consultam ao mesmo tempo. Se duas goroutines leem e escrevem a mesma variável sem coordenação, o resultado depende da ordem exata em que a CPU intercala as instruções, e essa ordem muda a cada execução. É o tipo de bug que passa em todos os testes e aparece em produção numa sexta-feira à noite.
+
+Neste capítulo o `agregador` ganha estatísticas por domínio e um cache de feeds, ambos atualizados por várias goroutines. Você vai ver a condição de corrida acontecer, detectá-la com o race detector e corrigi-la com `sync.Mutex` e `sync.RWMutex`. O código também troca a contagem manual de resultados por `sync.WaitGroup`, usando o método `WaitGroup.Go` do Go 1.25, e passa a fechar o channel de resultados no momento certo.
+
+**Você vai aprender:**
+
+- O que é uma condição de corrida e por que maps não podem ser escritos por várias goroutines
+- Detectar corridas com `go run -race` e `go test -race`
+- Proteger estado compartilhado com `sync.Mutex` e acelerar leituras com `sync.RWMutex`
+- Esperar um grupo de goroutines com `sync.WaitGroup` e `WaitGroup.Go`
+- Usar `sync.Once`, `sync.OnceValues` e os tipos do pacote `sync/atomic`
+- Escolher entre channel e mutex para cada situação
+
+## A condição de corrida
+
+Imagine uma variável `total` com valor 5 e duas goroutines que fazem `total = total * 2`. Essa linha não é uma operação única: é ler `total`, multiplicar e escrever de volta. Se as duas goroutines leem 5 antes de qualquer uma escrever, ambas calculam 10 e ambas escrevem 10. Você esperava 20 e recebeu 10, sem erro nenhum. Isso é uma **condição de corrida** (race condition): o resultado depende de quem "ganha a corrida".
+
+O mesmo acontece com `contador++`. Veja no agregador, contando posts com 100 goroutines:
+
+```go
+// exemplo_corrida/main.go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	total := 0
+	porDominio := make(map[string]int)
+
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() {
+			total++                 // corrida: ler, somar, escrever
+			porDominio["go.dev"]++ // corrida num map: pode derrubar o programa
+		})
+	}
+	wg.Wait()
+	fmt.Println(total, porDominio["go.dev"])
+}
+
+// 93 91    (os números mudam a cada execução)
+// ou: fatal error: concurrent map writes
+```
+
+O inteiro perde incrementos em silêncio. O map é pior: o runtime do Go detecta escritas concorrentes num map e encerra o programa com `fatal error`, que não pode ser recuperado com `recover`. Maps não são seguros para uso concorrente porque uma escrita pode reorganizar a estrutura interna (crescer, mover buckets) enquanto outra goroutine está no meio de uma leitura.
+
+## O race detector
+
+Corridas dependem de temporização, então rodar o programa dez vezes e ver o resultado certo não prova nada. O Go traz um detector que instrumenta cada acesso à memória e acusa acessos concorrentes sem sincronização:
+
+```bash
+go run -race .
+go test -race ./...
+```
+
+```text
+==================
+WARNING: DATA RACE
+Read at 0x00c000012128 by goroutine 8:
+  main.main.func1()
+      /agregador/exemplo_corrida/main.go:15 +0x2c
+
+Previous write at 0x00c000012128 by goroutine 7:
+  main.main.func1()
+      /agregador/exemplo_corrida/main.go:15 +0x3c
+==================
+```
+
+O relatório mostra as duas goroutines e as linhas envolvidas. O detector só encontra corridas que de fato acontecem durante a execução, por isso ele brilha nos testes que exercitam o código concorrente. O programa instrumentado fica várias vezes mais lento e usa mais memória, então ele é ferramenta de desenvolvimento e de CI, não de produção. No Nível 2 o `go test -race` entra no pipeline de integração contínua.
+
+## sync.Mutex: um de cada vez
+
+**Mutex** vem de *mutual exclusion*, exclusão mútua. Ele tem dois métodos: `Lock` e `Unlock`. Só uma goroutine por vez consegue segurar a trava; as outras que chamarem `Lock` ficam bloqueadas até a dona chamar `Unlock`. O trecho entre os dois é a **seção crítica**.
+
+O idioma em Go é guardar o mutex junto dos dados que ele protege, numa struct com métodos, e nunca expor o dado cru:
+
+```go
+// estatisticas.go
+package main
+
+import (
+	"maps"
+	"net/url"
+	"sync"
+)
+
+// contadorDominios conta posts por domínio. É seguro para uso concorrente.
+type contadorDominios struct {
+	mu       sync.Mutex // protege contagem
+	contagem map[string]int
+}
+
+func novoContadorDominios() *contadorDominios {
+	return &contadorDominios{contagem: make(map[string]int)}
+}
+
+func (c *contadorDominios) Registrar(postURL string) {
+	u, err := url.Parse(postURL)
+	if err != nil {
+		return // URL inválida fica fora da estatística
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.contagem[u.Hostname()]++
+}
+
+func (c *contadorDominios) Total(dominio string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.contagem[dominio]
+}
+
+// Retrato devolve uma cópia: quem chama pode percorrê-la sem trava.
+func (c *contadorDominios) Retrato() map[string]int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.contagem)
+}
+```
+
+Três decisões nesse código merecem atenção:
+
+- **`defer c.mu.Unlock()` logo depois do `Lock`.** Escrever `Lock`, trabalho, `Unlock` funciona, mas basta alguém acrescentar um `return` no meio para a trava nunca ser liberada, e todo o programa trava na próxima chamada. O `defer` garante a liberação em qualquer saída.
+- **A leitura também trava.** Ler um map enquanto outra goroutine escreve é tão perigoso quanto duas escritas.
+- **`Retrato` devolve uma cópia.** Se devolvesse `c.contagem`, quem chamou poderia ler o map sem trava enquanto outra goroutine escreve, e a proteção iria embora.
+
+Note também que o `url.Parse` fica **fora** da seção crítica. Segure a trava pelo menor tempo possível: tudo o que está entre `Lock` e `Unlock` é executado por uma goroutine de cada vez, e é exatamente isso que deixa o código mais lento.
+
+<Callout type="warning" title="Nunca copie um mutex">
+Um `sync.Mutex` copiado é outra trava, independente da original. Se os métodos de `contadorDominios` tivessem receiver de valor (`func (c contadorDominios) Registrar`), cada chamada travaria a sua própria cópia, e a proteção não existiria. Por isso structs com mutex usam receiver de ponteiro e são passadas como ponteiro. O `go vet` acusa esse erro (verificação `copylocks`); rode-o sempre.
+</Callout>
+
+## sync.RWMutex: muitos leitores, um escritor
+
+Ler um map de várias goroutines ao mesmo tempo é seguro, desde que ninguém esteja escrevendo. O `sync.RWMutex` aproveita isso: além de `Lock` e `Unlock`, ele tem `RLock` e `RUnlock`. Várias goroutines podem segurar a trava de leitura juntas; a trava de escrita é exclusiva e espera todos os leitores saírem.
+
+| Situação | Outro `RLock` | Outro `Lock` |
+|---|---|---|
+| Ninguém com a trava | entra | entra |
+| Leitores com `RLock` | entra | espera |
+| Escritor com `Lock` | espera | espera |
+
+O cache de feeds do agregador é consultado a cada download e atualizado só quando um feed muda, o caso clássico de muitas leituras e poucas escritas:
+
+```go
+// cache.go
+package main
+
+import (
+	"sync"
+
+	"github.com/seu-usuario/agregador/internal/rss"
+)
+
+type cacheFeeds struct {
+	mu    sync.RWMutex
+	posts map[string][]rss.Post // chave: URL do feed
+}
+
+func novoCacheFeeds() *cacheFeeds {
+	return &cacheFeeds{posts: make(map[string][]rss.Post)}
+}
+
+func (c *cacheFeeds) Obter(feedURL string) ([]rss.Post, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	posts, ok := c.posts[feedURL]
+	return posts, ok
+}
+
+func (c *cacheFeeds) Guardar(feedURL string, posts []rss.Post) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.posts[feedURL] = posts
+}
+```
+
+O `RWMutex` não é automaticamente melhor: ele tem mais custo de gerenciamento que o `Mutex`. Use quando as leituras dominam e a seção crítica não é trivial; para um contador atualizado o tempo todo, o `Mutex` simples costuma ganhar. Meça antes de trocar.
+
+<Callout type="warning" title="RLock não vira Lock">
+Uma goroutine que segura `RLock` e chama `Lock` no mesmo mutex trava para sempre: o `Lock` espera todos os leitores saírem, inclusive ela própria. O mesmo vale para chamar `Lock` duas vezes na mesma goroutine: mutexes do Go não são reentrantes. Se um método travado precisa chamar outro, extraia a parte sem trava para uma função auxiliar.
+</Callout>
+
+## sync.WaitGroup: esperando o grupo terminar
+
+No capítulo anterior, `baixarTodos` contava `len(feeds)` resultados para saber quando parar. O `sync.WaitGroup` faz essa contagem por você: é um contador que sobe quando uma tarefa começa, desce quando ela termina, e `Wait` bloqueia até ele chegar a zero.
+
+A forma clássica, que você vai encontrar em quase todo código existente:
+
+```go
+var wg sync.WaitGroup
+for _, f := range feeds {
+	wg.Add(1) // antes de criar a goroutine, nunca dentro dela
+	go func() {
+		defer wg.Done()
+		// ... baixar f
+	}()
+}
+wg.Wait()
+```
+
+Desde o Go 1.25, `wg.Go(f)` faz o `Add(1)`, cria a goroutine e chama `Done` ao final, eliminando os dois erros mais comuns (esquecer o `Done` e chamar `Add` dentro da goroutine). O agregador usa a forma nova:
+
+```go
+// concorrencia.go (continuação)
+func baixarComEstatisticas(feeds []rss.Feed, cont *contadorDominios, cache *cacheFeeds) []rss.Post {
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex // protege todos
+		todos []rss.Post
+	)
+	for _, f := range feeds {
+		wg.Go(func() {
+			posts, ok := cache.Obter(f.URL)
+			if !ok {
+				var err error
+				posts, err = baixarFeed(f)
+				if err != nil {
+					log.Printf("feed %s: %v", f.Nome, err)
+					return
+				}
+				cache.Guardar(f.URL, posts)
+			}
+			for _, p := range posts {
+				cont.Registrar(p.URL)
+			}
+			mu.Lock()
+			todos = append(todos, posts...)
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	return todos
+}
+```
+
+(Acrescente `"log"` e `"sync"` aos imports de `concorrencia.go`.) O `append` na slice compartilhada também é uma corrida: duas goroutines podem ler o mesmo tamanho e escrever na mesma posição. Por isso o `mu` local.
+
+## Fechando o channel quando há vários remetentes
+
+A regra "só quem envia fecha" fica difícil quando há várias goroutines enviando: nenhuma delas sabe se é a última. A solução idiomática é uma goroutine extra que espera o `WaitGroup` e só então fecha:
+
+```go
+// baixarEmFluxo entrega cada resultado assim que fica pronto e fecha
+// o channel quando todos os feeds terminaram.
+func baixarEmFluxo(feeds []rss.Feed) <-chan resultado {
+	saida := make(chan resultado)
+	var wg sync.WaitGroup
+	for _, f := range feeds {
+		wg.Go(func() {
+			posts, err := baixarFeed(f)
+			saida <- resultado{feed: f, posts: posts, err: err}
+		})
+	}
+	go func() {
+		wg.Wait()
+		close(saida)
+	}()
+	return saida
+}
+
+// no main:
+for r := range baixarEmFluxo(feeds) {
+	fmt.Println(r.feed.Nome, len(r.posts), r.err)
+}
+```
+
+Esse é o padrão **fan-in**: muitas goroutines produzindo para um channel só, consumido com `range`. Ele volta, mais elaborado, no Nível 3.
+
+## sync.Once e os tipos atômicos
+
+`sync.Once` executa uma função uma única vez, mesmo que várias goroutines a chamem juntas; as outras esperam a primeira terminar. Desde o Go 1.21, `sync.OnceValue` e `sync.OnceValues` fazem o mesmo e guardam o retorno:
+
+```go
+// lê feeds.txt só na primeira chamada; as seguintes devolvem o mesmo resultado
+var lerFeedsPadrao = sync.OnceValues(func() ([]byte, error) {
+	return os.ReadFile("feeds.txt")
+})
+
+dados, err := lerFeedsPadrao()
+```
+
+Para contadores e flags simples, o pacote `sync/atomic` oferece tipos que fazem a operação inteira (ler, somar, escrever) de forma indivisível, sem mutex:
+
+```go
+var baixados atomic.Int64
+
+wg.Go(func() {
+	// ...
+	baixados.Add(1)
+})
+wg.Wait()
+fmt.Println("feeds baixados:", baixados.Load())
+```
+
+Use `atomic.Int64`, `atomic.Bool` e `atomic.Pointer[T]` (os tipos, disponíveis desde o Go 1.19) em vez das funções antigas como `atomic.AddInt64`: com os tipos, é impossível acessar o valor sem passar pela operação atômica. Atômicos servem para um valor isolado; quando duas variáveis precisam mudar juntas, use mutex. Existe também `sync.Map`, otimizado para chaves escritas uma vez e lidas muitas, mas para a maioria dos casos um map comum com mutex é mais claro e igualmente rápido.
+
+## Channel ou mutex?
+
+Um provérbio do Go resume a preferência da linguagem: *não comunique compartilhando memória; compartilhe memória comunicando*. Outro completa: *channels orquestram, mutexes serializam*.
+
+- **Channel** quando dados passam de uma goroutine para outra: resultados de trabalho, eventos, sinais de término, filas de tarefas.
+- **Mutex** quando várias goroutines precisam ler e alterar o **mesmo estado** que mora num lugar: um cache, um contador, um registro de conexões.
+
+Forçar um channel onde um mutex resolve gera uma goroutine "dona do estado" e um protocolo de mensagens para algo que seriam três linhas com `Lock`. Forçar mutex onde os dados fluem gera estado compartilhado que não precisava existir. O agregador usa os dois: channel para os resultados dos downloads, mutex para as estatísticas e o cache.
+
+## O que esta versão ainda não faz
+
+O código agora é seguro, mas tem estruturas que repetem a mesma lógica para tipos diferentes: o cache guarda `[]rss.Post`, e se amanhã você quiser um cache de `rss.Feed` ou de usuários, vai copiar a struct inteira trocando o tipo. O próximo capítulo usa **generics** para escrever esse cache uma vez, para qualquer tipo, e ainda escreve funções genéricas para filtrar e paginar posts.
+
+## Na entrevista
+
+**O que é uma condição de corrida?** É quando duas ou mais goroutines acessam a mesma memória ao mesmo tempo, pelo menos uma delas escrevendo, sem sincronização. O resultado depende da intercalação das instruções e muda entre execuções.
+
+**Como você encontra corridas em Go?** Com o race detector: `go test -race` e `go run -race`. Ele instrumenta os acessos à memória e relata as goroutines e linhas envolvidas. Só detecta corridas que acontecem na execução, por isso precisa de testes que exercitem o código concorrente.
+
+**Qual a diferença entre Mutex e RWMutex?** O `Mutex` permite um dono por vez, para leitura ou escrita. O `RWMutex` permite muitos leitores simultâneos com `RLock` ou um único escritor com `Lock`. Vale a pena quando as leituras dominam; nos outros casos o `Mutex` é mais simples e muitas vezes mais rápido.
+
+**Por que não se deve copiar uma struct com sync.Mutex?** Porque a cópia tem uma trava independente; o código passa a travar coisas diferentes e a exclusão mútua some. Structs com mutex usam receivers de ponteiro, e o `go vet` aponta cópias.
+
+**Como fechar um channel com vários remetentes?** Cada remetente roda num `WaitGroup`, e uma goroutine separada faz `wg.Wait()` e depois `close(canal)`. Assim o fechamento acontece exatamente uma vez, depois do último envio.
+
+## Pratique
+
+1. Rode o exemplo da corrida com e sem `-race`. Depois corrija-o de duas formas: com `sync.Mutex` e com `atomic.Int64` para o total.
+2. Acrescente ao `contadorDominios` um método `MaisFrequentes(n int) []string` que devolve os `n` domínios com mais posts. Faça a ordenação fora da seção crítica, usando `Retrato`.
+3. Troque o `Mutex` do `contadorDominios` por `RWMutex` e use `RLock` em `Total` e `Retrato`. Rode com `-race` para confirmar que continua correto.
+4. Reescreva `baixarComEstatisticas` com `wg.Add(1)` e `defer wg.Done()` (a forma anterior ao Go 1.25). Depois mova o `Add` para dentro da goroutine e explique por que o `Wait` pode retornar cedo demais.
+5. Use `baixarEmFluxo` no `main` e imprima o tempo decorrido a cada resultado recebido, para ver os feeds chegando um a um.
+
+<Quiz question="Uma struct com sync.Mutex tem o método func (c contador) Inc() que faz Lock, incrementa e Unlock. O que acontece com várias goroutines chamando Inc?" options={["Funciona, porque o mutex é compartilhado","O compilador recusa o código","A proteção não existe: cada chamada trava a própria cópia do mutex, e o incremento também vai para uma cópia","O programa entra em deadlock"]} answer={2} explanation="Com receiver de valor, a struct inteira é copiada a cada chamada, inclusive o mutex. Cada goroutine trava a sua cópia e o incremento se perde. O go vet acusa esse erro com a verificação copylocks." />
+
+<Quiz question="Uma goroutine segura RLock de um RWMutex. Outra chama Lock no mesmo mutex. O que acontece?" options={["A segunda espera até todos os leitores liberarem a trava","As duas executam juntas","A primeira perde a trava","O programa causa panic"]} answer={0} explanation="A trava de escrita é exclusiva: Lock espera que todos os RLock em andamento sejam liberados. Enquanto isso, novos leitores também esperam, para o escritor não passar fome." />
+
+<Quiz question="O que wg.Go(f), introduzido no Go 1.25, faz?" options={["Executa f na goroutine atual e incrementa o contador","Chama Add(1), executa f numa nova goroutine e chama Done quando f termina","Espera todas as goroutines e depois executa f","Cria uma goroutine que nunca é contada pelo Wait"]} answer={1} explanation="WaitGroup.Go junta os três passos do padrão clássico. Isso elimina os erros de esquecer o Done e de chamar Add dentro da goroutine, quando o Wait pode retornar antes de a goroutine ser contada." />
+
+## Base no CodeForge
+
+- [Go: Concorrência com goroutines e channels](/learn/carreira-go/go-goroutines-channels): o capítulo anterior, de onde vêm `baixarFeed` e `resultado`.
+- [Go: Generics e restrições de tipo](/learn/carreira-go/go-generics): o próximo passo, com um cache genérico protegido por mutex.
+- [sync e select](/learn/go/sync-e-select): o pacote `sync` do ângulo de entrevista.
+- [Locks e mutex](/learn/concorrencia/locks-e-mutex) e [Condições de corrida](/learn/concorrencia/condicoes-de-corrida): a teoria por trás deste capítulo.
+- [Operações atômicas e CAS](/learn/concorrencia/operacoes-atomicas-e-cas): como os tipos de `sync/atomic` funcionam por dentro.
+
+## Referências
+
+- [Pacote sync](https://pkg.go.dev/sync)
+- [Pacote sync/atomic](https://pkg.go.dev/sync/atomic)
+- [Data Race Detector](https://go.dev/doc/articles/race_detector)
+- [The Go Memory Model](https://go.dev/ref/mem)
+- [Notas de lançamento do Go 1.25](https://go.dev/doc/go1.25)

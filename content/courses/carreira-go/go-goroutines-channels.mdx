@@ -1,0 +1,432 @@
+---
+title: "Go: Concorrência com goroutines e channels"
+kind: lesson
+---
+
+Um agregador de RSS passa quase todo o tempo esperando: espera o DNS responder, espera a conexão TCP abrir, espera o servidor do blog mandar o XML. Se cada feed leva meio segundo e você tem quarenta, baixar um depois do outro custa vinte segundos em que a CPU fica parada. O trabalho de cada feed é independente dos outros, então não há motivo para esperar em fila: dá para disparar todos ao mesmo tempo e juntar os resultados conforme chegam.
+
+Aqui o `agregador` aprende a fazer isso. A lista de feeds, que até agora era percorrida em sequência, passa a ser baixada em paralelo por goroutines, e os resultados voltam para o `main` por um channel. O download ainda é simulado (uma espera aleatória no lugar da rede), o que deixa você ver o ganho de tempo e os erros de sincronização sem depender da internet. No capítulo de HTTP a simulação vira uma requisição de verdade.
+
+**Você vai aprender:**
+
+- A diferença entre código sequencial e concorrente, e por que programas que esperam rede ganham tanto com concorrência
+- Criar goroutines com a palavra-chave `go` e entender por que elas não devolvem valores
+- Enviar e receber por channels, com e sem buffer, e reconhecer um deadlock
+- Fechar channels, percorrê-los com `range` e esperar vários eventos com `select`
+- Usar timeouts e tickers do pacote `time` e restringir a direção de um channel no tipo
+
+## Sequencial versus concorrente
+
+Código sequencial executa uma instrução depois da outra, de cima para baixo. É o mais fácil de ler e de raciocinar, e na maior parte do tempo é o que você quer. Em `x := 5; x++; fmt.Println(x)`, cada linha depende da anterior: não há como executá-las ao mesmo tempo.
+
+Mas quando dois blocos não dependem um do outro, eles podem rodar simultaneamente. Processadores modernos têm vários núcleos, e cada núcleo executa instruções em paralelo com os outros. Um programa que só usa um núcleo deixa o resto da máquina ociosa.
+
+Dois termos que vale separar desde já:
+
+- **Concorrência** é a forma de estruturar o programa: várias tarefas em andamento, que podem se intercalar.
+- **Paralelismo** é a execução literal ao mesmo tempo, em núcleos diferentes.
+
+Um programa concorrente roda até num único núcleo (as tarefas se revezam), e é exatamente o caso do agregador: o ganho não vem de calcular mais rápido, vem de **não ficar parado esperando**. Enquanto um feed espera a rede, outro está sendo processado. Programas limitados por I/O (rede, disco, banco) ganham com concorrência mesmo com um núcleo; programas limitados por CPU só ganham se houver paralelismo de verdade.
+
+O runtime do Go decide quantas goroutines executam código Go em paralelo pela variável `GOMAXPROCS`, que por padrão é o número de núcleos disponíveis. Desde o Go 1.25 esse padrão respeita o limite de CPU do container (cgroup), o que evita que um serviço limitado a 2 CPUs num servidor de 64 núcleos tente rodar 64 threads.
+
+## Goroutines: a palavra-chave go
+
+Uma **goroutine** é uma função executando de forma concorrente com o resto do programa. Para criar uma, coloque `go` antes da chamada:
+
+```go
+// exemplo/main.go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func avisar(msg string) {
+	time.Sleep(250 * time.Millisecond)
+	fmt.Println("recebido:", msg)
+}
+
+func main() {
+	go avisar("feed novo")
+	fmt.Println("enviado: feed novo")
+	time.Sleep(500 * time.Millisecond) // só para o exemplo: veja o aviso abaixo
+}
+
+// enviado: feed novo
+// recebido: feed novo
+```
+
+A linha com `go` não espera: a execução segue imediatamente para a próxima linha, e `avisar` roda em segundo plano. Por isso uma chamada com `go` **não devolve valor**: quem chamou já seguiu em frente e não há onde receber o retorno. Para trazer um resultado de volta você usa um channel.
+
+Goroutines são baratas. Cada uma começa com uma pilha de poucos kilobytes que cresce sob demanda, e o escalonador do Go distribui milhares delas sobre poucas threads do sistema operacional. Criar dez mil goroutines é normal; criar dez mil threads do sistema não é.
+
+<Callout type="warning" title="Quando o main termina, tudo termina">
+O programa acaba quando a função `main` retorna, mesmo que haja goroutines no meio do trabalho. Elas são encerradas sem aviso. O `time.Sleep` do exemplo é um remendo para a demonstração; em código real você sincroniza com channels (este capítulo) ou com `sync.WaitGroup` (próximo capítulo). Um `Sleep` "grande o bastante" funciona na sua máquina e falha no servidor lento.
+</Callout>
+
+## Channels: uma fila segura entre goroutines
+
+Um **channel** é uma fila tipada e segura para uso concorrente: uma goroutine coloca valores numa ponta e outra os retira na outra, na mesma ordem. Ele é criado com `make` e usa o operador `<-` nas duas direções:
+
+```go
+canal := make(chan int)
+
+go func() {
+	canal <- 42 // envia
+}()
+
+v := <-canal // recebe
+fmt.Println(v) // 42
+```
+
+Num channel sem buffer, **enviar e receber bloqueiam**. Quem envia fica parado até alguém receber, e quem recebe fica parado até alguém enviar. O valor passa de mão em mão, e esse encontro sincroniza as duas goroutines.
+
+Se todas as goroutines do programa ficarem bloqueadas, o runtime percebe e encerra com um erro:
+
+```go
+func main() {
+	canal := make(chan int)
+	canal <- 42 // ninguém vai receber: main fica parada aqui
+	fmt.Println(<-canal)
+}
+
+// fatal error: all goroutines are asleep - deadlock!
+```
+
+O envio e o recebimento estão na mesma goroutine, então o recebimento nunca chega a executar. A correção é mover o envio (ou o recebimento) para outra goroutine. O runtime só detecta o caso em que *todas* as goroutines estão presas; se uma única goroutine fica bloqueada para sempre enquanto o resto do programa segue, ninguém avisa. Isso é um vazamento de goroutine, e você verá um logo adiante.
+
+## Baixando os feeds em paralelo
+
+Primeiro, a simulação do download. Ela espera um tempo aleatório e falha para qualquer URL com "quebrado", para que o tratamento de erro também apareça:
+
+```go
+// baixar.go
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"strings"
+	"time"
+
+	"github.com/seu-usuario/agregador/internal/rss"
+)
+
+// baixarFeed simula o download de um feed: espera entre 200 e 800 ms
+// e devolve três posts. O capítulo de HTTP troca isto pela rede.
+func baixarFeed(f rss.Feed) ([]rss.Post, error) {
+	time.Sleep(time.Duration(200+rand.IntN(600)) * time.Millisecond)
+	if strings.Contains(f.URL, "quebrado") {
+		return nil, fmt.Errorf("baixar %s: servidor respondeu 503", f.URL)
+	}
+	posts := make([]rss.Post, 0, 3)
+	for i := range 3 {
+		posts = append(posts, rss.Post{
+			Titulo:      fmt.Sprintf("%s: post %d", f.Nome, i+1),
+			URL:         fmt.Sprintf("%s/posts/%d", f.URL, i+1),
+			PublicadoEm: time.Now().Add(-time.Duration(i) * time.Hour),
+			FeedURL:     f.URL,
+		})
+	}
+	return posts, nil
+}
+```
+
+A goroutine não devolve valor, então cada uma envia um `resultado` pelo channel, com o feed, os posts e o erro juntos. Um channel transporta um tipo só, e uma struct pequena é o jeito idiomático de mandar "valor ou erro":
+
+```go
+// concorrencia.go
+package main
+
+import "github.com/seu-usuario/agregador/internal/rss"
+
+type resultado struct {
+	feed  rss.Feed
+	posts []rss.Post
+	err   error
+}
+
+// baixarTodos dispara uma goroutine por feed e recolhe exatamente
+// len(feeds) resultados, na ordem em que ficarem prontos.
+func baixarTodos(feeds []rss.Feed) []resultado {
+	resultados := make(chan resultado)
+	for _, f := range feeds {
+		go func() {
+			posts, err := baixarFeed(f)
+			resultados <- resultado{feed: f, posts: posts, err: err}
+		}()
+	}
+
+	todos := make([]resultado, 0, len(feeds))
+	for range len(feeds) {
+		todos = append(todos, <-resultados)
+	}
+	return todos
+}
+```
+
+O `main` junta os posts de todos os feeds e ordena do mais recente para o mais antigo:
+
+```go
+// main.go
+package main
+
+import (
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/seu-usuario/agregador/internal/rss"
+)
+
+func main() {
+	feeds := []rss.Feed{
+		{Nome: "Blog do Go", URL: "https://go.dev/blog/feed.atom"},
+		{Nome: "Notícias de back-end", URL: "https://exemplo.com/backend/rss"},
+		{Nome: "Podcast de infra", URL: "https://exemplo.com/infra/rss"},
+		{Nome: "Feed quebrado", URL: "https://exemplo.com/quebrado"},
+	}
+
+	inicio := time.Now()
+	var posts []rss.Post
+	for _, r := range baixarTodos(feeds) {
+		if r.err != nil {
+			fmt.Println("erro:", r.err)
+			continue
+		}
+		fmt.Printf("%-22s %d posts\n", r.feed.Nome, len(r.posts))
+		posts = append(posts, r.posts...)
+	}
+
+	slices.SortFunc(posts, func(a, b rss.Post) int {
+		return b.PublicadoEm.Compare(a.PublicadoEm)
+	})
+	fmt.Printf("%d posts em %v\n", len(posts), time.Since(inicio).Round(time.Millisecond))
+}
+
+// Podcast de infra        3 posts
+// erro: baixar https://exemplo.com/quebrado: servidor respondeu 503
+// Blog do Go             3 posts
+// Notícias de back-end   3 posts
+// 9 posts em 781ms
+```
+
+A versão sequencial, com um `for` chamando `baixarFeed` direto, leva a soma das esperas (perto de 2 segundos para quatro feeds). A concorrente leva o tempo do feed **mais lento**. Rode as duas e compare; com quarenta feeds a diferença fica gritante. Note também que a ordem da saída muda a cada execução: quem termina primeiro chega primeiro.
+
+<Callout type="tip" title="A variável do laço é nova a cada iteração">
+A goroutine usa `f`, a variável do `for`. Até o Go 1.21 todas as iterações compartilhavam a mesma variável, e as goroutines frequentemente liam o último feed da lista; tutoriais antigos copiam com `f := f` ou passam `f` como argumento. Desde o Go 1.22 (com `go 1.22` ou mais recente no `go.mod`), cada iteração tem a sua própria `f`, e o código acima está correto como está.
+</Callout>
+
+## Tokens: quando o valor não importa
+
+Às vezes o que interessa é **quando** algo aconteceu, não o que foi enviado. Para isso se usa `chan struct{}`: a struct vazia não ocupa memória e deixa claro para o leitor que o valor é só um sinal (um "token").
+
+```go
+// esperar até que n feeds avisem que terminaram
+func esperarFeeds(prontos <-chan struct{}, n int) {
+	for i := range n {
+		<-prontos
+		fmt.Printf("feed %d de %d pronto\n", i+1, n)
+	}
+}
+```
+
+A linha `<-prontos` recebe e descarta o valor: ela só existe para bloquear até o token chegar.
+
+## Channels com buffer
+
+`make(chan T, n)` cria um channel com espaço para `n` valores. O envio só bloqueia quando o buffer está cheio, e o recebimento só bloqueia quando está vazio. Um channel com buffer desacopla um pouco as duas pontas: quem produz pode adiantar trabalho sem esperar o consumidor.
+
+```go
+fila := make(chan string, 3)
+fila <- "https://go.dev/blog/feed.atom"
+fila <- "https://exemplo.com/backend/rss" // não bloqueia: ainda há espaço
+fmt.Println(len(fila), cap(fila))         // 2 3
+```
+
+O buffer não é uma ferramenta para "consertar" deadlocks. Se o programa só funciona porque o buffer é grande o bastante, ele quebra quando a lista crescer. Use buffer quando você sabe exatamente quantos valores vão passar (como "um resultado por feed") ou quando quer limitar quanto trabalho pode ficar acumulado.
+
+## close e range
+
+Quem envia pode avisar que não há mais nada com `close(canal)`. Do lado de quem recebe, a segunda variável do recebimento diz se o channel ainda está aberto:
+
+```go
+post, ok := <-saida
+if !ok {
+	// fechado e vazio: post tem o valor zero de rss.Post
+}
+```
+
+Num channel com buffer, `ok` só vira `false` depois que o buffer foi esvaziado: nenhum valor enviado se perde com o `close`. Na prática, quase sempre se usa `range`, que recebe até o channel ser fechado:
+
+```go
+// emitirPosts devolve um channel que entrega os posts um a um
+// e é fechado pela própria goroutine que envia.
+func emitirPosts(posts []rss.Post) <-chan rss.Post {
+	saida := make(chan rss.Post)
+	go func() {
+		defer close(saida)
+		for _, p := range posts {
+			saida <- p
+		}
+	}()
+	return saida
+}
+
+for p := range emitirPosts(posts) {
+	fmt.Println(p.Titulo)
+}
+```
+
+A regra é: **só quem envia fecha**, e só quando tem certeza de que não vai enviar mais. Enviar num channel fechado causa `panic`, e quem recebe não tem como saber se o remetente terminou. Fechar também não é obrigatório: um channel que ninguém mais referencia é recolhido pelo coletor de lixo. Você fecha quando o receptor precisa saber que acabou, como no `range`.
+
+## select: esperando vários channels
+
+`select` é um `switch` para channels: ele espera em vários ao mesmo tempo e executa o caso do primeiro que ficar pronto. Se mais de um estiver pronto, um é escolhido ao acaso, então não dependa de ordem entre os casos.
+
+O uso mais comum no agregador é o prazo. `time.After(d)` devolve um channel que recebe um valor depois de `d`:
+
+```go
+// concorrencia.go (continuação)
+func baixarTodosComPrazo(feeds []rss.Feed, prazo time.Duration) []resultado {
+	// buffer de len(feeds): se desistirmos, as goroutines atrasadas
+	// ainda conseguem enviar e terminar, em vez de ficarem presas.
+	resultados := make(chan resultado, len(feeds))
+	for _, f := range feeds {
+		go func() {
+			posts, err := baixarFeed(f)
+			resultados <- resultado{feed: f, posts: posts, err: err}
+		}()
+	}
+
+	limite := time.After(prazo)
+	todos := make([]resultado, 0, len(feeds))
+	for range len(feeds) {
+		select {
+		case r := <-resultados:
+			todos = append(todos, r)
+		case <-limite:
+			fmt.Printf("prazo de %v estourado: %d de %d feeds\n", prazo, len(todos), len(feeds))
+			return todos
+		}
+	}
+	return todos
+}
+```
+
+(Acrescente `"fmt"` e `"time"` aos imports de `concorrencia.go`.)
+
+<Callout type="warning" title="Goroutine vazando no timeout">
+Se `resultados` não tivesse buffer, as goroutines dos feeds lentos ficariam bloqueadas para sempre no envio depois que a função retornasse, porque ninguém mais lê o channel. Num programa que roda uma vez isso passa despercebido; num servidor que repete a operação a cada minuto, as goroutines presas se acumulam até a memória acabar. Toda goroutine que você cria precisa de um caminho garantido para terminar.
+</Callout>
+
+Um `select` com `default` não bloqueia: se nenhum channel estiver pronto, o `default` executa na hora. É útil para "tente enviar, e se não der, siga em frente".
+
+Para repetir algo em intervalos, use `time.NewTicker`, cujo campo `C` recebe um valor a cada período:
+
+```go
+func atualizarPeriodicamente(feeds []rss.Feed, intervalo, duracao time.Duration) {
+	ticker := time.NewTicker(intervalo)
+	defer ticker.Stop()
+	fim := time.After(duracao)
+
+	for {
+		select {
+		case <-ticker.C:
+			r := baixarTodosComPrazo(feeds, intervalo)
+			fmt.Printf("%s: %d feeds atualizados\n", time.Now().Format(time.TimeOnly), len(r))
+		case <-fim:
+			fmt.Println("encerrando atualizações")
+			return
+		}
+	}
+}
+```
+
+Esse laço é o esqueleto do scraper que o agregador ganha no fim do Nível 1. Há também `time.Tick`, que devolve só o channel; desde o Go 1.23 tickers sem `Stop` não vazam mais, mas `NewTicker` com `defer ticker.Stop()` continua deixando a intenção explícita.
+
+## Channels só de leitura e só de escrita
+
+O tipo de um parâmetro pode restringir a direção: `<-chan T` só permite receber e `chan<- T` só permite enviar. O compilador rejeita o uso contrário.
+
+```go
+func produzir(saida chan<- rss.Post, posts []rss.Post) {
+	defer close(saida)
+	for _, p := range posts {
+		saida <- p
+	}
+}
+
+func consumir(entrada <-chan rss.Post) int {
+	total := 0
+	for range entrada {
+		total++
+	}
+	return total
+}
+```
+
+Um `chan T` comum é convertido automaticamente para qualquer das duas direções na chamada. A restrição documenta o papel de cada função e impede, por exemplo, que um consumidor feche o channel por engano (fechar um `<-chan` não compila).
+
+## Os axiomas dos channels
+
+| Operação | channel nil | channel fechado |
+|---|---|---|
+| Enviar | bloqueia para sempre | `panic` |
+| Receber | bloqueia para sempre | devolve o valor zero na hora, `ok == false` |
+| Fechar | `panic` | `panic` |
+
+O valor zero de um channel é `nil`; um channel declarado com `var c chan int` e nunca inicializado com `make` trava quem usar. O comportamento "nil bloqueia para sempre" tem um uso legítimo: dentro de um `select`, atribuir `nil` a um channel desliga aquele caso.
+
+<Callout type="note" title="Concorrência tem custo">
+Goroutines e channels são baratos, mas não grátis, e código concorrente é mais difícil de ler e testar. Use quando há espera independente a sobrepor (rede, disco) ou trabalho de CPU que se divide bem. Somar os números de uma slice pequena em goroutines fica mais lento do que um `for` simples.
+</Callout>
+
+## O que esta versão ainda não faz
+
+Cada goroutine trabalha isolada e devolve o resultado por um channel, então nada é compartilhado. Mas suponha que você queira um contador de posts por domínio, atualizado por todas as goroutines ao mesmo tempo num `map[string]int`. Maps não são seguros para escrita concorrente, e o programa pode quebrar com `fatal error: concurrent map writes`. Também não há um jeito simples de "esperar todas as goroutines terminarem" sem contar resultados à mão. O próximo capítulo resolve as duas coisas com o pacote `sync`: `Mutex`, `RWMutex` e `WaitGroup`.
+
+## Na entrevista
+
+**Qual a diferença entre concorrência e paralelismo?** Concorrência é estruturar o programa em tarefas independentes que podem se intercalar; paralelismo é executar tarefas literalmente ao mesmo tempo em núcleos diferentes. Um programa concorrente pode rodar num único núcleo, e ainda assim ganhar muito se as tarefas passam o tempo esperando I/O.
+
+**O que é uma goroutine e por que ela é mais leve que uma thread?** É uma função executando de forma concorrente, gerenciada pelo runtime do Go. Começa com uma pilha de poucos KB que cresce sob demanda, e o escalonador do runtime multiplexa milhares de goroutines sobre poucas threads do sistema, com troca de contexto barata.
+
+**O que acontece ao enviar num channel sem buffer sem nenhum receptor?** A goroutine bloqueia até alguém receber. Se todas as goroutines ficarem bloqueadas, o runtime encerra com "all goroutines are asleep - deadlock!"; se só aquela ficar presa, é um vazamento de goroutine silencioso.
+
+**Quem deve fechar um channel, e o que acontece ao enviar num channel fechado?** Quem envia, e só quando tem certeza de que não enviará mais. Enviar num channel fechado causa `panic`; receber de um channel fechado devolve o valor zero imediatamente, com `ok` igual a `false`.
+
+**Para que serve o select?** Para esperar em vários channels ao mesmo tempo e reagir ao primeiro que ficar pronto. É a base de timeouts (`time.After`), cancelamento, tickers e envios não bloqueantes (com `default`).
+
+## Pratique
+
+1. Escreva a versão sequencial do download (um `for` chamando `baixarFeed`) e meça as duas com `time.Since`. Aumente a lista para 20 feeds e compare de novo.
+2. Remova a goroutine de `baixarTodos` (chame `baixarFeed` direto e envie no channel) e rode. Explique, com suas palavras, a mensagem de deadlock.
+3. Em `baixarTodosComPrazo`, use um prazo de 400 ms e conte quantos feeds chegam a tempo. Depois tire o buffer do channel e explique o que acontece com as goroutines atrasadas.
+4. Crie `filtrarPosts(entrada <-chan rss.Post, palavra string) <-chan rss.Post`, que repassa só os posts cujo título contém a palavra e fecha a saída quando a entrada acabar. Encadeie com `emitirPosts`.
+5. Use `atualizarPeriodicamente` com intervalo de 1 segundo e duração de 5 segundos. Quantas atualizações aparecem, e por que a primeira só acontece depois de 1 segundo?
+
+<Quiz question="O que acontece quando uma goroutine recebe de um channel que já foi fechado e está vazio?" options={["Bloqueia para sempre","Causa panic","Recebe o valor zero imediatamente, com ok igual a false","Recebe o último valor enviado de novo"]} answer={2} explanation="Receber de um channel fechado nunca bloqueia: devolve o valor zero do tipo e ok false. Quem bloqueia para sempre é o channel nil, e o panic acontece ao enviar ou fechar de novo." />
+
+<Quiz question="Por que baixarTodosComPrazo cria o channel de resultados com buffer igual a len(feeds)?" options={["Para que as goroutines que terminarem depois do prazo consigam enviar e encerrar, sem ficarem presas","Para que o select escolha os casos em ordem","Porque channels sem buffer não funcionam com select","Para deixar o download de cada feed mais rápido"]} answer={0} explanation="Depois do prazo ninguém mais lê o channel. Com buffer para todos os resultados, cada goroutine atrasada envia e termina; sem buffer, ela ficaria bloqueada no envio para sempre, um vazamento de goroutine." />
+
+<Quiz question="Qual tipo de parâmetro impede, em tempo de compilação, que uma função feche ou envie num channel de posts?" options={["chan rss.Post","chan<- rss.Post","*chan rss.Post","<-chan rss.Post"]} answer={3} explanation="O tipo <-chan só permite receber. Enviar ou chamar close nele não compila, o que documenta e garante que a função é apenas consumidora." />
+
+## Base no CodeForge
+
+- [Go: Pacotes, módulos e ambiente de desenvolvimento local](/learn/carreira-go/go-pacotes-modulos-ambiente-local): a organização em `internal/rss` que este capítulo usa.
+- [Go: Mutexes e o pacote sync](/learn/carreira-go/go-mutex-pacote-sync): o próximo passo, quando as goroutines precisam compartilhar estado.
+- [Goroutines](/learn/go/goroutines) e [Canais](/learn/go/canais): os mesmos conceitos do ângulo de entrevista.
+- [Deadlock](/learn/concorrencia/deadlock): as condições que levam um programa a travar e como evitá-las.
+- [Concorrência vs paralelismo](/learn/concorrencia/concorrencia-vs-paralelismo): a distinção a fundo.
+- [Produtor-consumidor](/learn/concorrencia/produtor-consumidor): o padrão por trás de `emitirPosts` e `filtrarPosts`.
+
+## Referências
+
+- [Effective Go: Concurrency](https://go.dev/doc/effective_go#concurrency)
+- [The Go Memory Model](https://go.dev/ref/mem)
+- [Go Concurrency Patterns: Pipelines and cancellation](https://go.dev/blog/pipelines)
+- [Fixing For Loops in Go 1.22](https://go.dev/blog/loopvar-preview)
+- [Pacote time](https://pkg.go.dev/time)

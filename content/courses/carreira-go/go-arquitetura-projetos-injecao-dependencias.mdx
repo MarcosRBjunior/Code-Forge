@@ -1,0 +1,272 @@
+---
+title: "Go: Arquitetura de projetos, camadas e injeção de dependências"
+kind: lesson
+---
+
+No começo do `agregador`, tudo cabia numa struct `apiConfig` com um `*database.Queries` pendurado nela e funções ligadas direto às rotas do chi. Isso funciona muito bem para 6 endpoints e 400 linhas, mas começa a doer quando o projeto cresce: o handler mistura leitura de JSON, validação de regra de negócio e SQL; para testar se "não pode inscrever o mesmo feed duas vezes" você precisa de um PostgreSQL de pé; e trocar uma implementação vira um `grep` pelo repositório inteiro.
+
+Organizar um projeto Go não significa importar a estrutura de pastas de outro ecossistema. Go já tem regras próprias (`cmd/`, `internal/`, interfaces pequenas definidas por quem consome) que resolvem o acoplamento sem burocracia. Aqui você separa o `agregador` em camadas claras — transporte HTTP, serviço de domínio e persistência — ligadas por interfaces pequenas e montadas à mão no `cmd/api/main.go`.
+
+**Você vai aprender:**
+
+- Como organizar `cmd/` e `internal/` num repositório Go com vários binários
+- Por que definir interfaces no pacote **consumidor**, e não no pacote que implementa
+- Separar handler HTTP, serviço e repositório sem criar abstrações vazias
+- Montar o grafo de dependências explícito na raiz de composição (`main.go`)
+- Quando a injeção manual basta e quando ferramentas como `wire` ou `fx` fazem sentido
+
+## O layout `cmd/` e `internal/`
+
+Um projeto Go idiomático evita hierarquias fundas (`src/app/domain/repositories/impl/...`) e organiza o código pelo papel de cada pacote:
+
+```text
+agregador/
+  cmd/
+    api/          main.go (monta e sobe o servidor HTTP)
+    scraper/      main.go (monta e sobe o worker de coleta)
+  internal/
+    config/       leitura e validação de variáveis de ambiente
+    rss/          parser de XML e tipos puros de Feed/Post
+    feeds/        serviço de feeds e inscrições (regras de negócio)
+    posts/        serviço de listagem e paginação de posts
+    database/     código gerado pelo sqlc + adaptadores de repositório
+    api/          handlers chi, middlewares, OpenAPI gerado
+  sql/
+    schema/       migrações goose
+    queries/      consultas sqlc
+```
+
+Dois nomes têm significado especial para o compilador e para quem lê o repositório:
+
+- **`cmd/<nome>`** guarda apenas o ponto de entrada de cada executável: lê configuração, instancia dependências, registra sinais de encerramento e chama `Run`. Nenhuma regra de negócio mora aqui.
+- **`internal/`** é protegido pelo próprio compilador Go: nenhum módulo externo pode importar pacotes dentro de `internal/`. Isso dá liberdade para refatorar assinaturas e structs internas sem quebrar ninguém fora do repositório.
+
+## Camadas sem cerimônia excessiva
+
+O fluxo de uma requisição atravessa três responsabilidades distintas, sempre de fora para dentro:
+
+```text
+HTTP (internal/api)  ──▶  Serviço (internal/feeds)  ──▶  Banco (internal/database)
+  decodifica JSON           valida regras                  executa SQL (sqlc)
+  valida formato            coordena operações             traduz erros de driver
+  escolhe status HTTP       não sabe o que é HTTP          não conhece regra de negócio
+```
+
+Repare no que fica de fora de cada camada:
+
+1. **Transporte (`internal/api`)** conhece `http.Request`, `chi`, códigos de status e DTOs JSON (ou os tipos gerados pelo `oapi-codegen`). Ele **não** escreve SQL e **não** decide regras como "limite máximo de feeds por usuário".
+2. **Serviço (`internal/feeds`, `internal/posts`)** recebe structs de domínio ou entrada, aplica invariantes, coordena chamadas e devolve valores ou erros de domínio (`ErrFeedJaExiste`, `ErrNaoEncontrado`). Ele **não** importa `net/http`.
+3. **Repositório (`internal/database`)** implementa a persistência usando `sqlc` e traduz erros técnicos do driver (como violação de chave única `23505` do PostgreSQL) para erros de domínio que o serviço entende.
+
+<Callout type="note" title="Não crie uma camada só para repassar chamadas">
+Se um método de serviço hoje só chama `repo.ListarFeeds(ctx)` sem nenhuma regra em volta, tudo bem ele ser fino — o ganho vem quando você precisa combinar duas consultas, validar permissão ou disparar um evento sem tocar nos handlers HTTP. Mas evite criar pacotes genéricos como `utils/`, `helpers/` ou `models/` que viram depósito de tudo.
+</Callout>
+
+## Interfaces no consumidor, structs no provedor
+
+Em Java ou C#, é comum criar `interface FeedRepository` junto da implementação `PostgresFeedRepository`. Em Go, como interfaces são satisfeitas **implicitamente**, o idioma é o oposto: **quem retorna devolve uma struct concreta; quem recebe aceita uma interface pequena com só os métodos que usa**.
+
+Veja o pacote `internal/feeds`:
+
+```go
+// internal/feeds/servico.go
+package feeds
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+
+	"github.com/google/uuid"
+)
+
+var (
+	ErrFeedJaExiste   = errors.New("feed já cadastrado")
+	ErrNaoEncontrado  = errors.New("recurso não encontrado")
+)
+
+// Repositorio define apenas o que o serviço de feeds precisa do banco.
+type Repositorio interface {
+	CriarFeedComInscricao(ctx context.Context, usuarioID uuid.UUID, nome, url string) (Feed, error)
+	ListarFeeds(ctx context.Context) ([]Feed, error)
+	RemoverInscricao(ctx context.Context, usuarioID, inscricaoID uuid.UUID) error
+}
+
+type Servico struct {
+	repo   Repositorio
+	logger *slog.Logger
+}
+
+func NovoServico(repo Repositorio, logger *slog.Logger) *Servico {
+	return &Servico{
+		repo:   repo,
+		logger: logger,
+	}
+}
+
+func (s *Servico) Criar(ctx context.Context, usuarioID uuid.UUID, nome, url string) (Feed, error) {
+	if nome == "" {
+		return Feed{}, errors.New("nome do feed é obrigatório")
+	}
+	feed, err := s.repo.CriarFeedComInscricao(ctx, usuarioID, nome, url)
+	if err != nil {
+		return Feed{}, err
+	}
+	s.logger.InfoContext(ctx, "feed criado", "feed_id", feed.ID, "usuario_id", usuarioID)
+	return feed, nil
+}
+```
+
+Perceba o ganho imediato:
+
+- O pacote `internal/feeds` **não importa** `internal/database` nem `pgx`.
+- Se amanhã `internal/database` ganhar 40 métodos de posts e usuários, `feeds.Repositorio` continua com os 3 métodos de que precisa.
+- Nos testes unitários de `feeds`, você escreve um `repositorioFalso` em 15 linhas de Go sem precisar de framework de mock nem de Docker.
+
+Já o pacote `internal/database` não precisa nem importar `internal/feeds` se devolver tipos próprios ou se um pequeno adaptador fizer a ponte — e `NovoRepositorio(pool)` devolve `*PostgresRepositorio` (struct concreta), não uma interface.
+
+## A raiz de composição no `cmd/api/main.go`
+
+Em vez de espalhar `init()` mágicos, singletons globais ou containers baseados em reflexão, todas as dependências são criadas e conectadas em um único lugar: o `main.go` (ou uma função `run` chamada por ele).
+
+```go
+// cmd/api/main.go (trecho)
+package main
+
+import (
+	"context"
+	"log/slog"
+	"os"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/seu-usuario/agregador/internal/api"
+	"github.com/seu-usuario/agregador/internal/config"
+	"github.com/seu-usuario/agregador/internal/database"
+	"github.com/seu-usuario/agregador/internal/feeds"
+)
+
+func run(ctx context.Context, logger *slog.Logger) error {
+	cfg, err := config.Carregar()
+	if err != nil {
+		return err
+	}
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	// 1. Camada de persistência
+	queries := database.New(pool)
+	feedRepo := database.NovoFeedRepositorio(pool, queries)
+
+	// 2. Camada de serviço
+	feedServico := feeds.NovoServico(feedRepo, logger)
+
+	// 3. Camada de transporte HTTP
+	servidor := api.NovoServidor(api.Dependencias{
+		Feeds:  feedServico,
+		Logger: logger,
+	})
+
+	return servidor.OuvirEServir(ctx, cfg.Porta)
+}
+```
+
+Ler o `main.go` de cima para baixo mostra exatamente o grafo de dependências da aplicação inteira: quem depende de quem, em que ordem tudo sobe e em que ordem (`defer`) tudo fecha. Se você esquecer uma dependência, o compilador avisa na hora — não em runtime quando uma rota específica for chamada.
+
+## E o handler HTTP?
+
+O handler também recebe só o que precisa, por interface definida em `internal/api`:
+
+```go
+// internal/api/feeds.go
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/google/uuid"
+	"github.com/seu-usuario/agregador/internal/feeds"
+)
+
+type ServicoFeeds interface {
+	Criar(ctx context.Context, usuarioID uuid.UUID, nome, url string) (feeds.Feed, error)
+	Listar(ctx context.Context) ([]feeds.Feed, error)
+}
+
+func (s *Servidor) handleCriarFeed(w http.ResponseWriter, r *http.Request) {
+	usuarioID := usuarioDoContexto(r.Context())
+	var corpo struct {
+		Nome string `json:"nome"`
+		URL  string `json:"url"`
+	}
+	if err := lerJSON(w, r, &corpo); err != nil {
+		responderErro(w, http.StatusBadRequest, "JSON inválido")
+		return
+	}
+
+	feed, err := s.feeds.Criar(r.Context(), usuarioID, corpo.Nome, corpo.URL)
+	if err != nil {
+		if errors.Is(err, feeds.ErrFeedJaExiste) {
+			responderErro(w, http.StatusConflict, err.Error())
+			return
+		}
+		responderErroInterno(w, r, s.logger, err)
+		return
+	}
+
+	responderJSON(w, http.StatusCreated, feed)
+}
+```
+
+Com `ServicoFeeds` sendo uma interface em `internal/api`, os testes com `httptest` conseguem testar status codes, parsing JSON e mapeamento de erros sem banco de dados, enquanto os testes de integração usam o `feeds.Servico` real conectado ao PostgreSQL.
+
+## Injeção manual vs `wire` e `fx`
+
+| Abordagem | Como funciona | Quando usar |
+|---|---|---|
+| **Manual (construtores)** | Você chama `NovoX(y, z)` no `main.go` | Padrão recomendado para 90% dos serviços em Go; zero mágica, erro em compilação |
+| **Google Wire** | Geração de código (`wire_gen.go`) a partir de provedores | Projetos grandes com dezenas de serviços onde o `main.go` ficou repetitivo, mantendo checagem em compilação |
+| **Uber Fx** | Container em runtime com ciclo de vida (`OnStart`, `OnStop`) | Plataformas internas com muitos módulos plugáveis; falhas de wiring só aparecem ao iniciar |
+
+Na dúvida, fique com a injeção manual. Um `main.go` de 120 linhas que constrói tudo explícito é fácil de ler, fácil de depurar e não exige nenhuma biblioteca extra.
+
+<Callout type="tip" title="Evite dependências circulares antes que elas apareçam">
+Se o pacote `a` precisa do pacote `b` e `b` precisa de `a`, o compilador Go recusa compilar (`import cycle not allowed`). Quase sempre o sinal é claro: extraia a interface para um dos lados (ou mova tipos compartilhados de valor para um pacote menor abaixo dos dois).
+</Callout>
+
+## Na entrevista
+
+**Como você estrutura um projeto Go?** Uso `cmd/` para os binários (só inicialização e wiring) e `internal/` para os pacotes privados do serviço, separados por domínio ou responsabilidade (`feeds`, `posts`, `database`, `api`). Evito pacotes genéricos como `utils` e `models` compartilhados por tudo.
+
+**Onde você define as interfaces em Go?** No pacote que consome a dependência, não no que implementa, e com o menor número de métodos possível. Assim o serviço não importa o pacote do banco, e os testes unitários ficam triviais sem frameworks pesados de mock.
+
+**Por que a maioria dos times Go não usa um framework de DI como Spring ou Nest?** Porque funções construtoras (`NovoServico`) ligadas explicitamente no `main.go` dão segurança de tipos em tempo de compilação, não escondem ordem de inicialização nem reflexão em runtime, e deixam o grafo de dependências legível em um arquivo só.
+
+## Pratique
+
+1. Separe o handler de `POST /v1/inscricoes` do `agregador` para que ele chame um método `Inscrever(ctx, usuarioID, feedID)` em `internal/feeds`, sem nenhuma consulta SQL no pacote `api`.
+2. Defina uma interface `RepositorioInscricoes` em `internal/feeds` com apenas os métodos usados pelo serviço e escreva um teste unitário com um fake em memória cobrindo o caso de inscrição duplicada.
+3. Confira com `go list ./...` se `internal/feeds` não importa `net/http` nem `internal/database`.
+
+<Quiz question="Em Go idiomático, onde deve ficar a definição da interface que abstrai o acesso ao banco de dados para o serviço de feeds?" options={["No pacote internal/database, junto da implementação PostgreSQL","Em um pacote global internal/interfaces importado por todos","No pacote internal/feeds (quem consome), declarando apenas os métodos que o serviço usa","No arquivo main.go, para centralizar o wiring"]} answer={2} explanation="Interfaces em Go são satisfeitas implicitamente. Defini-las no consumidor mantém o serviço desacoplado do pacote de banco e reduz a interface ao mínimo necessário." />
+
+<Quiz question="Qual é o papel da pasta internal/ em um módulo Go?" options={["Indicar por convenção que os arquivos são rascunhos","Impedir em tempo de compilação que outros módulos Go importem aqueles pacotes","Esconder os arquivos do git status","Fazer o compilador otimizar mais agressivamente as funções"]} answer={1} explanation="O compilador Go impõe que pacotes sob internal/ só podem ser importados por código dentro da mesma árvore raiz do módulo." />
+
+<Quiz question="Qual a principal desvantagem de um container de injeção de dependências baseado em reflexão em runtime (como o Uber Fx) em comparação à injeção manual via construtores?" options={["Não funciona com PostgreSQL","Erros de dependência faltando ou tipos incompatíveis só são descobertos ao rodar a aplicação, não na compilação","Impede o uso de goroutines","Obriga a usar variáveis globais"]} answer={1} explanation="Na injeção manual (ou com geração de código como Wire), o compilador verifica imediatamente se todas as dependências foram fornecidas com o tipo certo." />
+
+## Base no CodeForge
+
+- [Go: Pacotes, módulos e ambiente de desenvolvimento local](/learn/carreira-go/go-pacotes-modulos-ambiente-local): a base de organização de pacotes e `go.mod`.
+- [Go: Interfaces, type assertions e type switches](/learn/carreira-go/go-interfaces): como interfaces implícitas funcionam em Go.
+- [Go: Testes table-driven, subtestes e httptest](/learn/carreira-go/go-testes-table-driven-httptest): como essas interfaces facilitam testar handlers e serviços.
+
+## Referências
+
+- [Go Wiki: Organizando um módulo Go](https://go.dev/doc/modules/layout)
+- [Effective Go: Interfaces](https://go.dev/doc/effective_go#interfaces)
+- [Go Code Review Comments: Interfaces](https://go.dev/wiki/CodeReviewComments#interfaces)

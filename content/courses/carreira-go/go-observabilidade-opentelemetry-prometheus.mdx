@@ -1,0 +1,481 @@
+---
+title: "Go: Observabilidade com OpenTelemetry e Prometheus"
+kind: lesson
+---
+
+Um usuário reclama que `GET /v1/posts` às vezes leva 3 segundos. O log da API mostra a requisição, o status 200 e a duração, e nada mais. A lentidão pode ter vindo do Redis, de uma consulta no PostgreSQL esperando um lock, do pool de conexões esgotado ou de um pico de CPU causado pelo scraper rodando no mesmo nó. E se a pergunta for "por que a notificação deste post chegou 40 minutos atrasada", a resposta atravessa o scraper, a tabela de outbox, o relay, o Kafka, o notificador e o serviço de e-mail, cada um com os próprios logs, em processos diferentes. Sem instrumentação, a investigação vira adivinhação e grep em vários lugares.
+
+O `agregador` passa a emitir os três sinais da observabilidade. Traces do OpenTelemetry seguem cada requisição da API pelo Redis e pelo banco, e cada post do scraper até o notificador, atravessando o Kafka pelos headers das mensagens (com uma parada na tabela `outbox_eventos`). Métricas no formato do Prometheus, num servidor administrativo separado, medem latência, erros e o trabalho dos serviços de fundo. E os logs do `slog` ganham o `trace_id`, que liga uma linha de log ao trace completo.
+
+**Você vai aprender:**
+
+- O que traces, métricas e logs respondem, e por que um não substitui o outro
+- Inicializar o SDK do OpenTelemetry com exportação OTLP, amostragem e encerramento correto
+- Instrumentar HTTP, banco e Redis com bibliotecas prontas e criar spans manuais no scraper
+- Propagar o contexto de trace pelo outbox e pelos headers do Kafka
+- Expor métricas com `prometheus/client_golang` sem explodir a cardinalidade
+- Escrever consultas PromQL para dashboards e regras de alerta baseadas em sintomas
+
+## Os três sinais
+
+**Métricas** são números agregados ao longo do tempo (requisições por segundo, p99 de latência, tamanho da fila): baratas, boas para alertas, mas sem o detalhe de cada evento. **Traces** registram o caminho de uma operação como uma árvore de *spans* (trechos com início, fim, atributos e status), possivelmente atravessando vários processos, e respondem "onde o tempo foi gasto?". **Logs** são eventos discretos com contexto e respondem "o que exatamente aconteceu?".
+
+Uma investigação usa os três em sequência: o alerta dispara por uma métrica, um trace lento mostra que o tempo está numa consulta, e os logs daquele trace mostram o erro. Por isso o elo entre os sinais (o `trace_id` nos logs, a rota nas métricas e nos spans) importa tanto quanto cada sinal.
+
+O **OpenTelemetry** (OTel) é o padrão aberto para gerar e transportar esses sinais, com SDKs para várias linguagens e o protocolo OTLP: o código emite OTLP, e você escolhe Jaeger, Tempo ou o serviço da sua nuvem sem mudar uma linha. Para métricas, o `agregador` usa o cliente oficial do Prometheus, o formato mais difundido em Kubernetes (o OTel também tem uma API de métricas, e as duas convivem).
+
+## O ambiente de observabilidade local
+
+No compose, o Jaeger recebe os traces por OTLP e mostra a interface em `localhost:16686`, e o Prometheus coleta as métricas dos três binários.
+
+```yaml
+# compose.yaml (trecho)
+services:
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports: ["16686:16686", "4317:4317"]
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alertas.yml:/etc/prometheus/alertas.yml:ro
+    ports: ["9090:9090"]
+```
+
+O `deploy/prometheus/prometheus.yml` define `scrape_interval: 15s`, carrega `alertas.yml` em `rule_files` e lista como alvos estáticos `api:8081`, `scraper:8081` e `notificador:8081`, a porta administrativa de cada binário. Cada binário recebe `OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317` e um `OTEL_SERVICE_NAME` próprio (`agregador-api`, `agregador-scraper`, `agregador-notificador`). Em produção, o normal é enviar para um **OpenTelemetry Collector**, que recebe de todos os serviços, aplica amostragem e filtros e repassa ao back-end escolhido.
+
+## Inicializando o SDK
+
+As dependências são `go.opentelemetry.io/otel` e `/otel/sdk`, o exportador `otlptracegrpc`, `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp`, `github.com/XSAM/otelsql`, `github.com/redis/go-redis/extra/redisotel/v9` e `github.com/prometheus/client_golang`, todas instaladas com `go get`.
+
+```go
+// internal/telemetria/telemetria.go
+package telemetria
+
+import (
+	"context"
+	"fmt"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+)
+
+// Iniciar devolve a função de encerramento, que envia os spans pendentes.
+func Iniciar(ctx context.Context, servico, versao string) (func(context.Context) error, error) {
+	// lê OTEL_EXPORTER_OTLP_ENDPOINT; com http:// a conexão é sem TLS
+	exp, err := otlptracegrpc.New(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("exportador OTLP: %w", err)
+	}
+	res, err := resource.New(ctx,
+		resource.WithAttributes(semconv.ServiceName(servico), semconv.ServiceVersion(versao)),
+		resource.WithFromEnv(),
+		resource.WithHost(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("resource: %w", err)
+	}
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(exp),
+		sdktrace.WithResource(res),
+		// 20% dos traces novos; se quem chamou já decidiu amostrar, respeita
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0.2))),
+	)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{}, propagation.Baggage{},
+	))
+	return tp.Shutdown, nil
+}
+```
+
+O `WithBatcher` acumula spans e envia em lotes numa goroutine própria, de modo que a requisição nunca espera a rede do exportador. O propagador `TraceContext` implementa o padrão W3C: o contexto viaja no header `traceparent`, no formato `00-<trace-id>-<span-id>-01`, que qualquer serviço compatível entende. O `main` de cada binário chama `telemetria.Iniciar` logo depois de carregar a configuração e adia a função devolvida num `defer`, com um contexto próprio de 5 segundos.
+
+<Callout type="warning" title="Sem Shutdown, os últimos spans somem">
+Os spans ficam num buffer até o próximo lote. Se o processo termina sem chamar `Shutdown` (ou se você chama `os.Exit`, que não executa os `defer`), os spans dos últimos segundos se perdem, e são justamente os que explicariam por que o processo morreu. O encerramento precisa de um contexto novo, com prazo próprio: o `ctx` do `signal.NotifyContext` já está cancelado nesse ponto.
+</Callout>
+
+## Traces na API, no banco e no Redis
+
+O `otelhttp` envolve o roteador e cria um span por requisição, lendo o `traceparent` de entrada quando ele existe. O nome do span precisa ser a **rota**, não o caminho: `GET /v1/inscricoes/{inscricaoID}` agrupa todas as exclusões, enquanto o caminho com o UUID geraria um nome diferente por requisição. Como o chi só conhece o padrão da rota depois de rotear, um middleware dentro do roteador renomeia o span na volta.
+
+```go
+// internal/telemetria/http.go
+package telemetria
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	"go.opentelemetry.io/otel/trace"
+)
+
+func NomearSpanPelaRota(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		rota := chi.RouteContext(r.Context()).RoutePattern()
+		span := trace.SpanFromContext(r.Context())
+		span.SetName(r.Method + " " + rota)
+		span.SetAttributes(semconv.HTTPRoute(rota))
+	})
+}
+```
+
+No `internal/api`, o roteador registra `r.Use(telemetria.NomearSpanPelaRota, m.MiddlewareHTTP)` (o segundo é o middleware de métricas, adiante) e é devolvido envolto em `otelhttp.NewHandler(r, "http.server", otelhttp.WithFilter(...))`, com um filtro que descarta `/v1/healthz` para as sondas não virarem traces.
+
+Para o banco, o `otelsql` envolve o driver do `database/sql` e cria um span por consulta, com o SQL como atributo. A troca é uma linha no `main`, e o sqlc não percebe a diferença porque continua recebendo um `*sql.DB`. Como os handlers já passam `r.Context()` para as queries desde o capítulo de context, os spans do banco nascem como filhos do span da requisição sem mais nenhum código.
+
+```go
+// cmd/api/main.go (trecho)
+db, err := otelsql.Open("pgx", cfg.DBURL, otelsql.WithAttributes(semconv.DBSystemPostgreSQL))
+if err != nil {
+	return fmt.Errorf("abrir banco: %w", err)
+}
+
+if err := redisotel.InstrumentTracing(rdb); err != nil {
+	return fmt.Errorf("instrumentar redis: %w", err)
+}
+```
+
+Nas chamadas de saída, o transporte do `otelhttp` cria o span do cliente e injeta o `traceparent` no request. No scraper, ele envolve o transporte com proteção contra SSRF do capítulo de segurança; no notificador, o cliente do serviço de e-mail (`Transport: otelhttp.NewTransport(transporteSeguro)` no `http.Client`). O trace continua no outro serviço se ele também for instrumentado.
+
+## Spans manuais no scraper
+
+O scraper não recebe requisições: cada ciclo do ticker começa um trace novo, e cada feed vira um span filho. Spans manuais seguem sempre o mesmo ritual: `tracer.Start` devolve um contexto novo (que deve ser passado adiante, senão os filhos ficam órfãos) e um span que precisa terminar com `End`.
+
+```go
+// internal/scraper/scraper.go (trecho)
+var tracer = otel.Tracer("github.com/seu-usuario/agregador/internal/scraper")
+
+func (s *Scraper) buscarFeed(ctx context.Context, feed database.Feed) (err error) {
+	ctx, span := tracer.Start(ctx, "scraper.buscarFeed", trace.WithAttributes(
+		attribute.String("feed.id", feed.ID.String()),
+		attribute.String("url.full", feed.Url),
+	))
+	defer func() {
+		resultado := "ok"
+		if err != nil {
+			resultado = "erro"
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		s.metricas.FeedsBuscados.WithLabelValues(resultado).Inc()
+		span.End()
+	}()
+
+	// busca e parse do capítulo de padrões de concorrência, agora com o ctx do span
+	conteudo, err := s.baixar(ctx, feed.Url)
+	if err != nil {
+		return fmt.Errorf("buscar %s: %w", feed.Url, err)
+	}
+	return s.salvarPosts(ctx, feed, conteudo)
+}
+```
+
+O retorno nomeado `err` permite que o `defer` veja o erro final, qualquer que seja o `return` que o produziu. Um span sem `End` nunca é exportado e fica preso na memória; num laço, extraia o corpo para uma função, porque um `defer` dentro do laço só roda quando a função inteira retorna. Use nomes de atributos das convenções semânticas (`url.full`, `http.route`, `db.system`) sempre que existirem: os back-ends de tracing os reconhecem e montam telas a partir deles.
+
+## Propagação pelo outbox e pelo Kafka
+
+A cadeia do post novo tem uma ruptura: o scraper grava o post e o evento na mesma transação, mas quem publica no Kafka é o relay, em outro momento e sem o contexto do scraper. Para o trace sobreviver, o contexto vai junto com o evento, numa coluna nova do outbox, criada com `goose -s -dir sql/schema create outbox_trace sql`.
+
+```sql
+-- sql/schema/NNN_outbox_trace.sql (o número que o goose gerou)
+-- +goose Up
+ALTER TABLE outbox_eventos ADD COLUMN trace_contexto JSONB NOT NULL DEFAULT '{}';
+
+-- +goose Down
+ALTER TABLE outbox_eventos DROP COLUMN trace_contexto;
+```
+
+Depois do `sqlc generate`, a query de inserção no outbox ganha o campo `TraceContexto`. O pacote de telemetria oferece a serialização do contexto e um *carrier* que lê e escreve nos headers de um `kgo.Record` do franz-go:
+
+```go
+// internal/telemetria/kafka.go
+package telemetria
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+)
+
+func Contexto(ctx context.Context) ([]byte, error) {
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	return json.Marshal(carrier)
+}
+
+func ContextoDe(ctx context.Context, dados []byte) context.Context {
+	carrier := propagation.MapCarrier{}
+	if err := json.Unmarshal(dados, &carrier); err != nil {
+		return ctx // sem contexto de origem: o relay começa um trace novo
+	}
+	return otel.GetTextMapPropagator().Extract(ctx, carrier)
+}
+
+// cabecalhos adapta os headers de um record à interface propagation.TextMapCarrier.
+type cabecalhos struct{ r *kgo.Record }
+
+func (c cabecalhos) Get(chave string) string {
+	for _, h := range c.r.Headers {
+		if h.Key == chave {
+			return string(h.Value)
+		}
+	}
+	return ""
+}
+
+func (c cabecalhos) Set(chave, valor string) {
+	c.r.Headers = slices.DeleteFunc(c.r.Headers, func(h kgo.RecordHeader) bool { return h.Key == chave })
+	c.r.Headers = append(c.r.Headers, kgo.RecordHeader{Key: chave, Value: []byte(valor)})
+}
+
+func (c cabecalhos) Keys() []string {
+	chaves := make([]string, 0, len(c.r.Headers))
+	for _, h := range c.r.Headers {
+		chaves = append(chaves, h.Key)
+	}
+	return chaves
+}
+
+func InjetarNoRecord(ctx context.Context, r *kgo.Record) {
+	otel.GetTextMapPropagator().Inject(ctx, cabecalhos{r})
+}
+
+func ExtrairDoRecord(ctx context.Context, r *kgo.Record) context.Context {
+	return otel.GetTextMapPropagator().Extract(ctx, cabecalhos{r})
+}
+```
+
+O fluxo fica assim: o scraper chama `telemetria.Contexto(ctx)` dentro da transação e grava o resultado em `trace_contexto`; o relay, ao ler o evento, faz `ctx = telemetria.ContextoDe(ctx, evento.TraceContexto)`, abre um span do tipo produtor (`trace.WithSpanKind(trace.SpanKindProducer)`) e chama `InjetarNoRecord` antes do `ProduceSync`; o notificador, para cada record, faz `ctx := telemetria.ExtrairDoRecord(ctx, rec)` e abre um span do tipo consumidor. No Jaeger, o trace do ciclo do scraper passa a mostrar, abaixo do span do feed, a publicação e o processamento no notificador, com o tempo que o evento ficou parado no outbox e no tópico. Se preferir algo pronto, o plugin `github.com/twmb/franz-go/plugin/kotel` instrumenta o cliente por hooks; o carrier manual continua útil para entender o que ele faz.
+
+## Métricas com o Prometheus
+
+O Prometheus funciona por **pull**: de tempos em tempos ele faz um `GET /metrics` em cada alvo e guarda as séries. Por isso as métricas ficam num servidor HTTP administrativo, na porta 8081, separado da API pública: o `/metrics` expõe detalhes internos e não deve passar pelo balanceador nem pelo rate limit. O próximo capítulo pendura o `pprof` no mesmo servidor.
+
+```go
+// internal/metricas/metricas.go
+package metricas
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+)
+
+type Metricas struct {
+	Registro      *prometheus.Registry
+	duracaoHTTP   *prometheus.HistogramVec
+	FeedsBuscados *prometheus.CounterVec
+	LeiturasCache *prometheus.CounterVec
+}
+
+// Novas roda uma vez, na partida: o pânico de registro duplicado (um bug)
+// aparece antes de servir tráfego.
+func Novas() *Metricas {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+	f := promauto.With(reg)
+	return &Metricas{
+		Registro: reg,
+		duracaoHTTP: f.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: "agregador",
+			Name:      "http_requisicao_duracao_segundos",
+			Help:      "Duração das requisições HTTP por rota e status.",
+			Buckets:   []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
+		}, []string{"metodo", "rota", "status"}),
+		FeedsBuscados: f.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "agregador", Name: "scraper_feeds_buscados_total",
+			Help: "Feeds processados pelo scraper, por resultado.",
+		}, []string{"resultado"}),
+		LeiturasCache: f.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "agregador", Name: "cache_leituras_total",
+			Help: "Leituras do cache, por resultado (acerto ou falta).",
+		}, []string{"resultado"}),
+	}
+}
+
+func (m *Metricas) MiddlewareHTTP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inicio := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		next.ServeHTTP(ww, r)
+		rota := chi.RouteContext(r.Context()).RoutePattern()
+		if rota == "" {
+			rota = "sem_rota" // 404: não usar o caminho, que é ilimitado
+		}
+		status := ww.Status()
+		if status == 0 {
+			status = http.StatusOK // o handler escreveu o corpo sem WriteHeader
+		}
+		m.duracaoHTTP.WithLabelValues(r.Method, rota, strconv.Itoa(status)).
+			Observe(time.Since(inicio).Seconds())
+	})
+}
+```
+
+```go
+// internal/admin/admin.go
+package admin
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+func NovoServidor(addr string, reg *prometheus.Registry) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
+	return &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+}
+```
+
+Um histograma guarda contagens por faixa (*bucket*) mais a soma e o total, e com isso o Prometheus calcula percentis agregando todas as réplicas, coisa que médias e percentis calculados em cada processo não permitem. Escolha os buckets em torno do que importa: se o objetivo é responder em até 300 ms, precisa haver buckets perto desse valor. O `cache.Novo` ganha o parâmetro `leituras *prometheus.CounterVec`, e o `Lembrar` incrementa `acerto` quando acha a chave e `falta` nos outros casos. O `main` de cada binário sobe o servidor administrativo numa goroutine, com a porta vinda da nova variável `ADMIN_PORT` do `internal/config`, e o desliga no shutdown junto com os demais.
+
+<Callout type="warning" title="Cardinalidade: cada combinação de rótulos é uma série nova">
+Cada valor distinto de cada rótulo multiplica o número de séries que o Prometheus guarda. Rótulos como `usuario_id`, `feed_url`, o caminho cru da requisição ou a mensagem de erro geram milhões de séries, consomem gigabytes de memória e derrubam o Prometheus. Rótulos devem ter poucos valores conhecidos: rota (o padrão), método, status, resultado. O detalhe de cada evento vai para traces e logs, que foram feitos para isso.
+</Callout>
+
+## Logs com trace_id
+
+Com o trace_id em cada linha, você parte de um span lento no Jaeger e encontra todos os logs daquela requisição, em todos os serviços. Um `slog.Handler` que envolve o original resolve isso para o projeto inteiro:
+
+```go
+// internal/telemetria/log.go
+package telemetria
+
+import (
+	"context"
+	"log/slog"
+
+	"go.opentelemetry.io/otel/trace"
+)
+
+type handlerComTrace struct{ slog.Handler }
+
+func LogComTrace(h slog.Handler) slog.Handler { return handlerComTrace{h} }
+
+func (h handlerComTrace) Handle(ctx context.Context, r slog.Record) error {
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		r.AddAttrs(slog.String("trace_id", sc.TraceID().String()))
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func (h handlerComTrace) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return handlerComTrace{h.Handler.WithAttrs(attrs)}
+}
+
+func (h handlerComTrace) WithGroup(nome string) slog.Handler {
+	return handlerComTrace{h.Handler.WithGroup(nome)}
+}
+```
+
+`WithAttrs` e `WithGroup` precisam ser reimplementados: sem eles, a struct embutida devolveria o handler interno, e um `logger.With(...)` perderia o trace_id. O handler só enxerga o trace se receber o contexto, então use as variantes `InfoContext`, `ErrorContext` e afins (o middleware de log de requisição do capítulo de configuração já deve usá-las). No `main`, `slog.New(telemetria.LogComTrace(slog.NewJSONHandler(os.Stdout, nil)))`.
+
+## Dashboards e alertas
+
+Para serviços que atendem requisições, o método **RED** organiza o dashboard: *Rate* (taxa), *Errors* (erros) e *Duration* (duração). Para recursos, o **USE**: utilização, saturação e erros. As consultas PromQL do painel principal da API:
+
+```text
+# fração de respostas 5xx
+sum(rate(agregador_http_requisicao_duracao_segundos_count{status=~"5.."}[5m]))
+  / sum(rate(agregador_http_requisicao_duracao_segundos_count[5m]))
+
+# p99 de latência por rota, agregando todas as réplicas
+histogram_quantile(0.99,
+  sum by (le, rota) (rate(agregador_http_requisicao_duracao_segundos_bucket[5m])))
+
+# taxa de acerto do cache
+sum(rate(agregador_cache_leituras_total{resultado="acerto"}[5m]))
+  / sum(rate(agregador_cache_leituras_total[5m]))
+```
+
+Alerte sobre **sintomas** que o usuário sente (erros, latência, scraper parado), não sobre causas (CPU a 80%, que pode ser normal). Todo alerta que acorda alguém precisa exigir uma ação e apontar um runbook.
+
+```yaml
+# deploy/prometheus/alertas.yml
+groups:
+  - name: agregador
+    rules:
+      - alert: APITaxaDeErroAlta
+        expr: |
+          sum(rate(agregador_http_requisicao_duracao_segundos_count{status=~"5.."}[5m]))
+            / sum(rate(agregador_http_requisicao_duracao_segundos_count[5m])) > 0.02
+        for: 10m
+        labels:
+          severidade: critica
+        annotations:
+          resumo: "Mais de 2% das requisições da API terminam em 5xx"
+```
+
+O `for` exige que a condição se mantenha antes de disparar, filtrando picos de segundos. Para o scraper, o sintoma é não processar nada: `sum(increase(agregador_scraper_feeds_buscados_total[30m])) == 0`. Num Grafana apontado para o Prometheus e para o Jaeger, essas consultas viram o painel do serviço. O passo seguinte, quando houver metas acordadas, é definir SLOs (por exemplo, 99,5% das requisições de `GET /v1/posts` abaixo de 300 ms em 30 dias) e alertar sobre o consumo do orçamento de erro.
+
+## O que esta versão ainda não faz
+
+Agora você sabe *onde* o tempo vai: o trace aponta que `GET /v1/posts` gasta 80% do tempo serializando JSON, ou que o scraper usa CPU demais ao parsear XML. Mas o trace para no limite da função; ele não diz *qual linha* consome CPU nem quem está alocando a memória que faz o garbage collector trabalhar sem parar. Para isso existe o profiling, assunto do próximo capítulo.
+
+## Na entrevista
+
+**Qual a diferença entre métricas, logs e traces?** Métricas são agregados numéricos baratos, bons para dashboards e alertas. Logs são eventos individuais com contexto. Traces mostram o caminho e o tempo de uma operação através de componentes e processos. Uma investigação típica parte do alerta (métrica), acha a operação lenta (trace) e lê o detalhe (logs ligados pelo trace_id).
+
+**Como o contexto de trace atravessa serviços?** Por propagação: o cliente injeta o contexto em metadados da chamada (o header `traceparent` do W3C Trace Context no HTTP, metadados no gRPC, headers da mensagem no Kafka) e o servidor extrai e continua o trace. Quando há uma etapa assíncrona, como um outbox, o contexto precisa ser salvo junto com o dado.
+
+**O que é cardinalidade em métricas e por que importa?** É o número de séries distintas, que é o produto dos valores possíveis de cada rótulo. Rótulos com valores ilimitados (IDs, URLs) criam milhões de séries e esgotam a memória do Prometheus. Detalhe por evento vai para traces e logs.
+
+**Por que histograma em vez de média ou de percentil calculado na aplicação?** A média esconde a cauda, que é o que o usuário sente. Percentis calculados em cada processo não podem ser combinados entre réplicas. Histogramas com buckets podem ser somados e permitem calcular o percentil agregado no Prometheus.
+
+**Como funciona a amostragem de traces e qual o risco?** Guardar todos os traces é caro, então se amostra uma fração. A amostragem na origem (head sampling), como `TraceIDRatioBased` com `ParentBased`, decide no início e mantém o trace inteiro coerente, mas pode descartar justamente o trace com erro. A amostragem na cauda (tail sampling), feita num Collector depois que o trace termina, permite guardar todos os traces com erro ou lentos, ao custo de memória no Collector.
+
+## Pratique
+
+1. Suba Jaeger e Prometheus pelo compose, faça algumas requisições e encontre no Jaeger um trace de `GET /v1/posts` com os spans do Redis e do PostgreSQL. Compare um trace com acerto e outro com falta no cache.
+2. Implemente o fluxo do outbox até o notificador e mostre num único trace o ciclo do scraper, a publicação em `posts.criados` e o processamento no notificador.
+3. Acrescente ao notificador o histograma `agregador_notificador_entrega_duracao_segundos` com o rótulo `resultado`, e a métrica de quantas vezes o circuit breaker abriu.
+4. Escreva a regra de alerta para p99 de `GET /v1/posts` acima de 500 ms por 10 minutos, e teste-a com `promtool test rules`.
+
+<Quiz question="Qual destes é um rótulo adequado para a métrica de duração de requisições HTTP?" options={["O ID do usuário autenticado","O caminho completo da requisição, com os IDs","O padrão da rota registrado no roteador","A mensagem de erro devolvida"]} answer={2} explanation="O padrão da rota tem poucos valores conhecidos. Os outros têm valores ilimitados e multiplicam as séries até esgotar a memória do Prometheus; esse detalhe pertence aos traces e logs." />
+
+<Quiz question="Por que o scraper grava o contexto de trace na tabela outbox_eventos?" options={["Porque o Kafka exige o traceparent em toda mensagem","Porque o relay publica o evento depois, em outro momento, sem o contexto do scraper, e o trace se romperia","Porque o PostgreSQL usa o trace_id como chave primária","Para que o Prometheus consiga ler o trace"]} answer={1} explanation="A propagação normal depende do contexto em memória. Como o outbox separa a gravação da publicação no tempo, o contexto precisa ser persistido com o evento e restaurado pelo relay antes de injetá-lo nos headers do record." />
+
+<Quiz question="O que acontece se o processo terminar sem chamar o Shutdown do TracerProvider?" options={["Os spans dos últimos segundos, ainda no buffer do batcher, são perdidos","O Jaeger rejeita todos os traces daquele serviço","Os spans são gravados em disco e enviados na próxima execução","Nada, porque cada span é enviado no momento em que termina"]} answer={0} explanation="O batcher acumula spans e envia em lotes. Shutdown força o envio do que restou; sem ele, os spans finais, muitas vezes os mais úteis para entender a parada, desaparecem." />
+
+## Base no CodeForge
+
+- [Os três pilares](/learn/system-design/tres-pilares): métricas, logs e traces e o papel de cada um.
+- [Tracing distribuído](/learn/system-design/tracing-distribuido): spans, propagação de contexto e amostragem.
+- [Métricas](/learn/system-design/metricas): tipos de métrica, RED, USE e percentis.
+- [Alertas](/learn/system-design/alertas): alertar sobre sintomas, fadiga de alertas e runbooks.
+- [Mensageria com Go e Kafka: eventos e o padrão outbox](/learn/carreira-go/go-mensageria-kafka-outbox): o fluxo que o trace atravessa.
+- [Go: Configuração por ambiente e logging estruturado com slog](/learn/carreira-go/go-configuracao-logging-slog): o logger que ganha o trace_id.
+
+## Referências
+
+- [OpenTelemetry: primeiros passos em Go](https://opentelemetry.io/docs/languages/go/getting-started/)
+- [Pacote otelhttp](https://pkg.go.dev/go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp)
+- [Prometheus: instrumentando uma aplicação Go](https://prometheus.io/docs/guides/go-application/)
+- [Prometheus: boas práticas de nomes e rótulos](https://prometheus.io/docs/practices/naming/)
+- [W3C Trace Context](https://www.w3.org/TR/trace-context/)

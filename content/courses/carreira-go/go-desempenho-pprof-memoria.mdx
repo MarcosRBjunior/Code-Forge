@@ -1,0 +1,380 @@
+---
+title: "Go: Desempenho com pprof, escape analysis e o garbage collector"
+kind: lesson
+---
+
+O dashboard do capítulo anterior mostra o problema: o p99 de `GET /v1/posts` dobrou desde a última versão, a CPU dos pods da API está alta e o uso de memória sobe em serrote até perto do limite do container. O trace diz que o tempo está dentro do handler, depois que os dados saíram do cache, mas não diz em qual linha. A tentação é otimizar o que parece lento (trocar a biblioteca de JSON, reescrever um laço), e a experiência de quem já fez isso muitas vezes é que o palpite quase sempre erra o alvo. Desempenho se trabalha com medição: um perfil mostra onde a CPU e as alocações realmente vão, e um benchmark prova que a mudança melhorou alguma coisa.
+
+O `agregador` ganha o `net/http/pprof` no servidor administrativo de cada binário, e você vai usá-lo para encontrar e corrigir dois pontos quentes da API: a conversão de posts para a resposta JSON, que realoca o slice a cada item, e a serialização, que aloca um buffer novo por requisição. No caminho, você aprende a ler a escape analysis do compilador, a ajustar o garbage collector para viver dentro do limite de memória do container e a usar o perfil de produção para o compilador otimizar o binário (PGO).
+
+**Você vai aprender:**
+
+- Expor o `pprof` com segurança e coletar perfis de CPU, heap, allocs e goroutines de um processo em execução
+- Ler um perfil: `flat` versus `cum`, `top`, `list` e flame graph
+- Medir com benchmarks, perfis de teste e `benchstat`, e não com impressão
+- Entender por que um valor vai para o heap com `-gcflags=-m` e quando `sync.Pool` ajuda
+- Configurar `GOGC` e `GOMEMLIMIT` e interpretar o `gctrace`
+- Aplicar PGO com um `default.pgo` coletado em produção
+
+## Meça antes de otimizar
+
+O ciclo de trabalho é sempre o mesmo: reproduzir o problema com carga realista, coletar um perfil, formular uma hipótese a partir dele, mudar uma coisa, medir de novo e comparar com estatística. Pular a primeira medição leva a otimizar código frio; pular a segunda leva a manter uma mudança que piorou outra coisa.
+
+Em Go, custo de desempenho costuma ter duas origens. A primeira é CPU gasta no próprio algoritmo (um laço quadrático, uma regex compilada a cada chamada). A segunda, muito comum em servidores, são **alocações**: cada valor alocado no heap custa a alocação em si e, depois, trabalho do garbage collector para encontrá-lo e liberá-lo. Reduzir alocações reduz CPU e latência de cauda ao mesmo tempo, porque o GC passa a rodar menos vezes.
+
+## pprof no servidor administrativo
+
+O pacote `net/http/pprof` expõe os perfis do runtime por HTTP. Importá-lo com `_` registra as rotas no `http.DefaultServeMux`, o que só é seguro se nada mais usa esse mux. O `agregador` registra os handlers explicitamente no servidor administrativo criado no capítulo de observabilidade, que nunca é exposto ao público.
+
+```go
+// internal/admin/admin.go
+package admin
+
+import (
+	"net/http"
+	"net/http/pprof"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+func NovoServidor(addr string, reg *prometheus.Registry) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
+
+	mux.HandleFunc("GET /debug/pprof/", pprof.Index) // heap, goroutine, allocs, block, mutex
+	mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		// sem WriteTimeout: um perfil de CPU de 30 s escreve a resposta só no fim
+	}
+}
+```
+
+<Callout type="warning" title="O pprof nunca vai para a internet, e não combina com WriteTimeout curto">
+Os perfis revelam a estrutura interna do código, os argumentos da linha de comando e, no perfil de goroutines, trechos de dados em uso. Além disso, alguém que dispare perfis de CPU em série consegue degradar o serviço. Mantenha o pprof numa porta separada, fora do Service e do Ingress, e acesse por `kubectl port-forward` ou pela rede interna. E repare no servidor sem `WriteTimeout`: com o timeout de 10 segundos que a API pública usa, `profile?seconds=30` seria cortado e você receberia uma resposta vazia sem entender por quê.
+</Callout>
+
+O custo do pprof em produção é baixo. O perfil de CPU amostra a pilha 100 vezes por segundo apenas enquanto está sendo coletado; o de heap usa uma amostra das alocações (uma a cada 512 KiB alocados, em média) e está sempre ligado. Por isso é prática comum deixá-lo habilitado em produção: o problema que você precisa investigar quase nunca se reproduz na sua máquina.
+
+## Lendo um perfil de CPU
+
+Com a API rodando e uma ferramenta de carga batendo em `GET /v1/posts` (`hey`, `oha` ou `k6` servem), colete 30 segundos de CPU:
+
+```bash
+go tool pprof -http=:8000 "http://localhost:8081/debug/pprof/profile?seconds=30"
+```
+
+A interface web abre com o grafo de chamadas; o menu *View* tem o **flame graph**, o mais útil para começar. Cada retângulo é uma função, a largura é a fração do tempo de CPU em que ela estava na pilha, e as funções chamadas ficam empilhadas acima (ou abaixo, conforme a orientação) de quem as chamou. Procure os retângulos largos que pertencem ao seu código. Na linha de comando, o mesmo perfil responde a `top` e `list`:
+
+```text
+(pprof) top 8 -cum
+      flat  flat%   sum%        cum   cum%
+     0.02s  0.4%   0.4%      3.91s 78.2%  net/http.(*conn).serve
+     0.01s  0.2%   0.6%      3.42s 68.4%  github.com/seu-usuario/agregador/internal/api.(*API).listarPosts
+     0.05s  1.0%   1.6%      1.98s 39.6%  encoding/json.Marshal
+     0.11s  2.2%   3.8%      1.21s 24.2%  github.com/seu-usuario/agregador/internal/api.postsParaResposta
+     0.31s  6.2%  10.0%      1.12s 22.4%  runtime.mallocgc
+     0.09s  1.8%  11.8%      0.87s 17.4%  runtime.growslice
+(pprof) list postsParaResposta
+```
+
+Os números são ilustrativos, mas o padrão é real. **flat** é o tempo gasto na própria função; **cum** (cumulativo) inclui tudo que ela chamou. Uma função com `cum` alto e `flat` baixo está apenas no caminho; uma com `flat` alto é onde a CPU queima. Aqui, `runtime.mallocgc` (alocação) e `runtime.growslice` (crescimento de slice) aparecendo embaixo de `postsParaResposta` são a pista. O `list` mostra o código-fonte com o custo por linha e aponta o `append`.
+
+## Heap, alocações e goroutines
+
+O endpoint `heap` tem quatro visões, escolhidas com `-sample_index`. `inuse_space` mostra quem segura a memória viva agora, a visão para vazamentos. `alloc_space` mostra quem mais alocou desde o início do processo, mesmo que já tenha sido liberado: é a visão que explica um GC ocupado.
+
+```bash
+# quem aloca mais (pressão sobre o GC)
+go tool pprof -sample_index=alloc_space http://localhost:8081/debug/pprof/heap
+
+# vazamento: compare dois momentos; só aparece o que cresceu entre eles
+curl -s -o antes.pb.gz http://localhost:8081/debug/pprof/heap
+curl -s -o depois.pb.gz http://localhost:8081/debug/pprof/heap   # minutos depois, sob carga
+go tool pprof -base antes.pb.gz depois.pb.gz
+
+# todas as goroutines, com a pilha de cada uma
+curl -s "http://localhost:8081/debug/pprof/goroutine?debug=2" | head -50
+```
+
+O perfil de **goroutines** é o detector de vazamento mais direto. Uma métrica `go_goroutines` que só cresce (o `GoCollector` do capítulo anterior já a exporta) indica goroutines presas; com `?debug=1`, as pilhas idênticas vêm agrupadas com a contagem, e mil goroutines paradas no mesmo `chan send` dentro do notificador apontam a linha exata. Os perfis de **block** e **mutex** mostram onde goroutines esperam por channels e locks, mas vêm desligados: ligue com `runtime.SetBlockProfileRate` e `runtime.SetMutexProfileFraction` durante a investigação. Para latência sem uso de CPU (esperas, escalonamento, pausas do GC), o perfil não basta: use `trace` com `go tool trace`, que mostra a linha do tempo de cada goroutine. No Go 1.25, o `trace.FlightRecorder` mantém os últimos segundos de trace em memória para serem gravados só quando algo dá errado.
+
+## Benchmarks, perfis de teste e benchstat
+
+O perfil apontou a conversão. Antes de mudar, crie um benchmark que reproduza o custo isoladamente:
+
+```go
+// internal/api/models_test.go
+package api
+
+import (
+	"database/sql"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+func postsFalsos(n int) []database.Post {
+	posts := make([]database.Post, n)
+	for i := range n {
+		posts[i] = database.Post{
+			ID:          uuid.New(),
+			Titulo:      fmt.Sprintf("Post %d", i),
+			Url:         fmt.Sprintf("https://exemplo.com/%d", i),
+			Descricao:   sql.NullString{String: "Resumo do post", Valid: true},
+			PublicadoEm: time.Now(),
+			FeedID:      uuid.New(),
+		}
+	}
+	return posts
+}
+
+func BenchmarkPostsParaResposta(b *testing.B) {
+	posts := postsFalsos(500)
+	for b.Loop() {
+		postsParaResposta(posts)
+	}
+}
+```
+
+O `b.Loop()` (Go 1.24+) substitui o laço com `b.N`: ele cuida do cronômetro, executa a preparação acima do laço uma única vez e impede que o compilador elimine a chamada cujo resultado não é usado. Rode com memória e perfis:
+
+```bash
+go test -run='^$' -bench=PostsParaResposta -benchmem -count=10 ./internal/api | tee antes.txt
+go test -run='^$' -bench=PostsParaResposta -benchmem -cpuprofile cpu.out -memprofile mem.out ./internal/api
+go tool pprof -sample_index=alloc_space mem.out
+```
+
+A versão atual da conversão é a forma que todo mundo escreve primeiro:
+
+```go
+// internal/api/models.go (antes)
+func postsParaResposta(posts []database.Post) []Post {
+	var resp []Post
+	for _, p := range posts {
+		resp = append(resp, postParaResposta(p))
+	}
+	return resp
+}
+```
+
+Com 500 posts, o `append` realoca o array e copia tudo umas dez vezes, porque a capacidade dobra a cada estouro (a partir de certo tamanho cresce 25%). Como o tamanho final é conhecido, a correção é pré-alocar:
+
+```go
+// internal/api/models.go (depois)
+func postsParaResposta(posts []database.Post) []Post {
+	resp := make([]Post, 0, len(posts))
+	for _, p := range posts {
+		resp = append(resp, postParaResposta(p))
+	}
+	return resp
+}
+```
+
+```bash
+go test -run='^$' -bench=PostsParaResposta -benchmem -count=10 ./internal/api | tee depois.txt
+go run golang.org/x/perf/cmd/benchstat@latest antes.txt depois.txt
+```
+
+```text
+                     │  antes.txt  │             depois.txt              │
+                     │   sec/op    │   sec/op     vs base                │
+PostsParaResposta-8    61.2µ ± 2%   38.9µ ± 1%  -36.44% (p=0.000 n=10)
+                     │    B/op     │    B/op      vs base                │
+PostsParaResposta-8   402.1Ki ± 0%  139.3Ki ± 0%  -65.36% (p=0.000 n=10)
+                     │  allocs/op  │  allocs/op   vs base                │
+PostsParaResposta-8     13.00 ± 0%    1.00 ± 0%  -92.31% (p=0.000 n=10)
+```
+
+Os números são ilustrativos; o formato é o da ferramenta. O `benchstat` compara as dez execuções de cada lado e só declara diferença quando ela é estatisticamente significativa (o `p` baixo); diferenças menores que o ruído aparecem como `~`. Uma única execução de benchmark não prova nada: o resultado varia com a temperatura da CPU, outros processos e o escalonador.
+
+<Callout type="tip" title="Benchmark em máquina barulhenta engana">
+Notebook com economia de energia, navegador aberto e build no fundo produzem variações de 10% ou mais entre execuções idênticas. Rode com a máquina quieta, sempre com `-count` de 6 a 10, e compare com `benchstat`. No CI, compare antes e depois na mesma máquina e no mesmo job, nunca contra um número guardado de outro dia.
+</Callout>
+
+## Escape analysis: pilha ou heap
+
+Em Go, você não escolhe onde um valor mora. O compilador faz a **escape analysis**: se ele prova que um valor não sobrevive à função que o criou, o valor fica na pilha, que é liberada de graça quando a função retorna. Se não consegue provar, o valor "escapa" para o heap e vira trabalho do GC. O relatório da análise aparece com `-gcflags=-m`:
+
+```go
+// internal/rss/escape_exemplo.go (para estudo)
+package rss
+
+import "fmt"
+
+type Item struct{ Titulo, Link string }
+
+func novoItem(titulo string) *Item {
+	it := Item{Titulo: titulo} // devolve o endereço: precisa sobreviver à função
+	return &it
+}
+
+func contarLetras(itens []Item) int { // só lê o slice: nada escapa
+	total := 0
+	for _, it := range itens {
+		total += len(it.Titulo)
+	}
+	return total
+}
+
+func registrar(it Item) {
+	fmt.Println(it.Titulo) // o argumento vira any: em geral escapa
+}
+```
+
+```bash
+go build -gcflags=-m ./internal/rss
+# ./escape_exemplo.go:8:2: moved to heap: it
+# ./escape_exemplo.go:12:19: itens does not escape
+# ./escape_exemplo.go:21:14: it.Titulo escapes to heap
+# ./escape_exemplo.go:7:6: can inline novoItem
+```
+
+As causas mais comuns de escape são: devolver ponteiro para variável local; guardar um ponteiro num lugar que vive mais (campo de struct no heap, map, channel, variável global); converter para interface (`any`, `error`, argumentos de `fmt`), porque o compilador nem sempre sabe o que o método da interface fará com o valor; closures que capturam variáveis e sobrevivem à função; e slices com tamanho não constante ou grande demais para a pilha. Com `-gcflags='-m -m'`, o compilador explica o motivo de cada decisão.
+
+Isso não significa evitar ponteiros e interfaces. Significa que, num caminho quente que o perfil apontou, vale olhar o relatório e perguntar se aquela alocação é necessária. Em código frio, clareza vence sempre.
+
+## sync.Pool para buffers temporários
+
+O perfil de alocações ainda mostra o `responderJSON` alocando um buffer novo a cada resposta. O `sync.Pool` guarda objetos temporários para reuso entre requisições, reduzindo alocações em caminhos de alto volume:
+
+```go
+// internal/api/json.go
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"sync"
+)
+
+var buffers = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+func responderJSON(w http.ResponseWriter, status int, v any) {
+	buf := buffers.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		// buffers enormes não voltam: segurariam memória para sempre
+		if buf.Cap() <= 64<<10 {
+			buffers.Put(buf)
+		}
+	}()
+
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
+		slog.Error("falha ao serializar resposta", "erro", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		slog.Debug("cliente desconectou durante a resposta", "erro", err)
+	}
+}
+```
+
+Serializar primeiro no buffer, e não direto no `ResponseWriter`, tem outra vantagem: se a serialização falhar, ainda dá para responder 500, porque nenhum byte foi enviado. O pool não garante nada sobre quantos objetos guarda: o GC pode esvaziá-lo a qualquer momento (desde o Go 1.13, os objetos sobrevivem a um ciclo numa área de reserva). Por isso ele serve para objetos que são caros de criar e baratos de descartar, nunca para recursos que precisam ser fechados, como conexões.
+
+<Callout type="warning" title="Objeto devolvido ao pool não pode continuar em uso">
+Depois do `Put`, outra goroutine pode receber o mesmo buffer e sobrescrevê-lo. Se o código ainda guardar uma referência a `buf.Bytes()` (por exemplo, num log assíncrono ou num cache), os dados mudam por baixo, e o bug só aparece sob concorrência, de forma intermitente. Também é preciso limpar o estado (`Reset`) a cada `Get`. Use pool apenas quando o perfil mostrar que a alocação importa, e mantenha o ciclo `Get`, uso e `Put` dentro de uma única função.
+</Callout>
+
+## O garbage collector, GOGC e GOMEMLIMIT
+
+O GC do Go é concorrente e não geracional: ele marca os objetos vivos enquanto o programa continua rodando (com pausas curtas, normalmente bem abaixo de um milissegundo) e libera o resto, sem mover objetos. Para decidir quando rodar, ele usa uma meta de heap controlada por **GOGC**. Com o padrão `GOGC=100`, um novo ciclo começa quando o heap atinge o dobro do que estava vivo ao fim do ciclo anterior: com 50 MB vivos, o próximo ciclo começa perto de 100 MB. GOGC maior troca memória por menos ciclos (menos CPU); menor faz o contrário. `GOGC=off` desliga o GC.
+
+Ver o GC trabalhar é simples:
+
+```bash
+GODEBUG=gctrace=1 ./api
+# gc 42 @12.315s 2%: 0.034+3.1+0.021 ms clock, 0.27+1.2/5.9/9.8+0.17 ms cpu, 96->99->48 MB, 100 MB goal, 0 MB stacks, 0 MB globals, 8 P
+```
+
+A linha mostra o número do ciclo, o tempo desde a partida, a fração de CPU gasta em GC até ali (2%), as durações das fases, o heap no início do ciclo, no fim e o que sobrou vivo (96, 99 e 48 MB), e a meta. Se a porcentagem passa de 10% a 20% sob carga, reduzir alocações é a otimização com maior retorno.
+
+O problema do GOGC sozinho em containers é que ele não sabe do limite de memória: com 150 MB vivos e `GOGC=100`, a meta seria 300 MB, e num container de 256 MiB o processo é morto pelo kernel (OOMKilled) antes de o GC rodar. O **GOMEMLIMIT** (Go 1.19+) é um limite suave para a memória total do runtime: ao se aproximar dele, o GC roda com mais frequência, independentemente do GOGC.
+
+```bash
+# container com limite de 256 MiB: deixe folga para pilhas, buffers do kernel e o que não é heap
+GOMEMLIMIT=230MiB ./api
+```
+
+A regra prática é algo entre 80% e 90% do limite do container. Há uma combinação útil para serviços com memória previsível: `GOGC=off` com `GOMEMLIMIT` faz o GC rodar só quando a memória chega perto do limite, economizando CPU. Ela é arriscada se o heap vivo puder crescer até o limite, porque o GC passaria a rodar sem parar. O runtime limita o GC a cerca de 50% da CPU nesse caso, então o processo fica muito lento em vez de morrer, mas fica lento. O próximo capítulo passa esse valor pelo manifesto do Kubernetes. O Go 1.25 traz ainda, como experimento (`GOEXPERIMENT=greenteagc`), um novo GC que melhora a localidade de memória e reduz o custo de marcação em programas com muitos objetos pequenos.
+
+## PGO: o perfil de produção otimiza o binário
+
+A **otimização guiada por perfil** (PGO, Go 1.21+) usa um perfil de CPU para o compilador decidir onde vale a pena fazer inlining agressivo e devirtualizar chamadas de interface nos caminhos quentes. O ganho típico fica entre 2% e 14% de CPU, sem mudar uma linha de código. O fluxo:
+
+```bash
+# 1. colete um perfil representativo de produção (ou da carga realista)
+curl -o cmd/api/default.pgo "http://localhost:8081/debug/pprof/profile?seconds=60"
+
+# 2. versione o arquivo; o build usa default.pgo do pacote main automaticamente
+git add cmd/api/default.pgo
+go build -o api ./cmd/api      # equivale a -pgo=auto
+go version -m api | grep pgo   # confirma: build -pgo=.../cmd/api/default.pgo
+```
+
+O perfil não precisa ser do mesmo código exato: o compilador tolera mudanças e ignora funções que não encontra. A prática recomendada é renovar o `default.pgo` periodicamente, por exemplo a cada release, a partir de produção. Como o arquivo fica no repositório, o Dockerfile e o CI não mudam. Perfis de várias réplicas podem ser combinados com `go tool pprof -proto a.pprof b.pprof > default.pgo`.
+
+## O que esta versão ainda não faz
+
+O `agregador` agora é medido, ajustado ao limite de memória e compilado com o perfil de produção, mas ainda roda pelo compose numa máquina só. Não há réplicas que sobem e descem com a carga, ninguém reinicia o scraper se ele travar, e um deploy ainda derruba as requisições em andamento. O próximo capítulo leva os três binários para o Kubernetes, onde o `GOMEMLIMIT`, o `GOMAXPROCS` e o graceful shutdown que você já tem passam a ser configurados pelo cluster.
+
+## Na entrevista
+
+**Qual a diferença entre flat e cum num perfil?** `flat` é o tempo (ou a memória) atribuído à própria função; `cum` soma também tudo que ela chamou. `cum` alto com `flat` baixo indica uma função no caminho para o custo; `flat` alto indica onde o custo de fato acontece.
+
+**Como você investigaria um vazamento de memória num serviço Go?** Olharia primeiro se o heap vivo cresce (métricas do runtime) e se o número de goroutines cresce, já que goroutines presas são a causa mais comum. Depois compararia dois perfis de heap `inuse_space` com `-base`, separados por alguns minutos de carga, e leria as pilhas no perfil de goroutines.
+
+**O que é escape analysis?** É a análise do compilador que decide se um valor pode ficar na pilha da função ou precisa ir para o heap, porque pode sobreviver a ela. Valores no heap custam alocação e trabalho do GC. `go build -gcflags=-m` mostra as decisões.
+
+**Para que serve o GOMEMLIMIT e como se relaciona com o GOGC?** GOGC define a meta de heap relativa ao heap vivo; GOMEMLIMIT é um teto absoluto e suave para a memória do runtime. Em containers, o GOMEMLIMIT perto do limite do cgroup faz o GC trabalhar mais antes de o kernel matar o processo, coisa que o GOGC, por não conhecer o limite, não faz.
+
+**Quando usar sync.Pool?** Para objetos temporários, caros de alocar e usados em alto volume, como buffers de serialização, quando o perfil mostra que a alocação pesa. Não serve como cache (o GC pode esvaziá-lo) nem para recursos que precisam ser fechados, e exige limpar o objeto a cada uso e nunca usá-lo depois do `Put`.
+
+## Pratique
+
+1. Ligue o pprof no servidor administrativo dos três binários, gere carga em `GET /v1/posts` e encontre no flame graph as três funções do seu código com maior `cum`.
+2. Escreva o benchmark de `postsParaResposta`, aplique a pré-alocação e compare com `benchstat` usando `-count=10`. Repita para o `responderJSON` com e sem `sync.Pool`.
+3. Rode `go build -gcflags=-m ./internal/...` e encontre três valores que escapam para o heap no caminho de `GET /v1/posts`. Explique cada um.
+4. Provoque um vazamento: no notificador, inicie uma goroutine por mensagem que envia num channel sem leitor. Encontre-o pela métrica `go_goroutines` e pelo perfil `goroutine?debug=1`, e corrija.
+5. Rode a API num container com `--memory=256m` e carga alta, primeiro sem e depois com `GOMEMLIMIT=230MiB`, observando o `gctrace` e se o container é morto.
+
+<Quiz question="No perfil de CPU, uma função aparece com flat de 0,01s e cum de 3,4s. O que isso indica?" options={["Ela é o gargalo e deve ser otimizada primeiro","Ela quase não gasta CPU em si, mas as funções que ela chama gastam muito","O perfil está corrompido","Ela foi otimizada pelo inlining"]} answer={1} explanation="flat mede só o tempo da própria função; cum inclui as chamadas. O custo está mais abaixo na pilha, e o list ou o flame graph mostram em qual chamada." />
+
+<Quiz question="Um serviço roda num container com limite de 512 MiB e é morto por OOM sob carga, embora o heap vivo fique em 220 MB. O que resolve sem mudar código?" options={["Aumentar GOGC para 200","Definir GOMAXPROCS=1","Chamar runtime.GC() a cada requisição","Definir GOMEMLIMIT perto de 460MiB"]} answer={3} explanation="Com GOGC=100, a meta de heap chega a cerca de 440 MB, e com o resto do processo estoura o limite. GOMEMLIMIT faz o GC rodar mais cedo ao se aproximar do teto. Aumentar GOGC piora, e GC manual por requisição destrói o desempenho." />
+
+<Quiz question="Qual destes trechos faz o valor escapar para o heap?" options={["Criar uma variável local e devolver o endereço dela","Somar os tamanhos dos itens de um slice recebido por parâmetro","Usar uma variável inteira como contador de um laço","Passar uma struct pequena por valor para outra função que só lê os campos"]} answer={0} explanation="O endereço devolvido precisa continuar válido depois que a função retorna, então o compilador move a variável para o heap. Nos outros casos, nada sobrevive à função e tudo pode ficar na pilha." />
+
+## Base no CodeForge
+
+- [Go: Slices por dentro](/learn/go/slices-por-dentro): capacidade, crescimento e o custo do `append` que o benchmark mediu.
+- [Go: Testes de integração com banco, fuzzing e benchmarks](/learn/carreira-go/go-testes-integracao-fuzzing-benchmarks): onde o `b.Loop()` apareceu pela primeira vez.
+- [Go: Observabilidade com OpenTelemetry e Prometheus](/learn/carreira-go/go-observabilidade-opentelemetry-prometheus): as métricas e o servidor administrativo que recebem o pprof.
+- [Memória virtual](/learn/sistemas-operacionais/memoria-virtual): o que o kernel faz quando o processo passa do limite.
+- [Containers, namespaces e cgroups](/learn/sistemas-operacionais/containers-namespaces-cgroups): de onde vem o limite de memória que o GOMEMLIMIT respeita.
+
+## Referências
+
+- [Diagnósticos em Go](https://go.dev/doc/diagnostics)
+- [Guia do garbage collector do Go](https://go.dev/doc/gc-guide)
+- [Otimização guiada por perfil](https://go.dev/doc/pgo)
+- [Pacote net/http/pprof](https://pkg.go.dev/net/http/pprof)
+- [Profiling Go Programs, no blog do Go](https://go.dev/blog/pprof)

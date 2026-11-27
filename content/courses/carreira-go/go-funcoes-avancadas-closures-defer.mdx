@@ -1,0 +1,354 @@
+---
+title: "Go: Funções de primeira classe, closures e defer"
+kind: lesson
+---
+
+Um agregador que só sabe filtrar do jeito que o programador previu vira uma coleção de funções quase iguais: `postsRecentes`, `postsRecentesDoFeed`, `postsRecentesDoFeedSemPatrocinio`. Cada combinação nova pede mais uma. O mesmo acontece num servidor HTTP: autenticação, log e medição de tempo precisam rodar em volta de dezenas de handlers, e copiar esse código em cada um é receita para esquecer em algum. A saída nos dois casos é tratar **funções como valores**: guardá-las, passá-las adiante, devolvê-las e embrulhar uma na outra.
+
+O `agregador` ganha aqui um tipo `FiltroPost`, filtros que se combinam numa única chamada, um comando que só roda para usuários com chave de API válida (a mesma forma do middleware de autenticação que a API vai ter no Nível 1) e um `defer` que mede quanto cada comando leva. Também passa a ler a lista de feeds de um arquivo, fechando-o com `defer` não importa por onde a função saia.
+
+**Você vai aprender:**
+
+- Declarar tipos função e passar funções como argumento (funções de primeira classe e de ordem superior)
+- Escrever funções anônimas e closures que capturam variáveis e guardam estado
+- Compor comportamento com funções que recebem e devolvem funções (currying e middleware)
+- Usar `defer` para limpeza e medição, sabendo quando os argumentos são avaliados e em que ordem os adiamentos rodam
+- Reconhecer as armadilhas de `defer` em laços e de estado compartilhado em closures
+
+## Funções são valores
+
+Em Go, uma função tem tipo, como qualquer outro valor. O tipo é a assinatura: `func(Post) bool` é "função que recebe um `Post` e devolve `bool`". Dá para guardar uma função numa variável, num campo de struct, num map, e passá-la como argumento. Linguagens com essa característica têm **funções de primeira classe**. Uma função que recebe ou devolve outra função é chamada de **função de ordem superior**.
+
+Dar nome ao tipo deixa as assinaturas legíveis:
+
+```go
+// filtros.go
+package main
+
+import (
+	"strings"
+	"time"
+)
+
+// FiltroPost decide se um post deve ser mantido.
+type FiltroPost func(Post) bool
+
+// filtrar mantém só os posts aprovados por todos os filtros.
+func filtrar(posts []Post, filtros ...FiltroPost) []Post {
+	var resultado []Post
+proximo:
+	for _, p := range posts {
+		for _, f := range filtros {
+			if !f(p) {
+				continue proximo
+			}
+		}
+		resultado = append(resultado, p)
+	}
+	return resultado
+}
+```
+
+`filtrar` é de ordem superior: não sabe nada sobre datas, feeds ou termos. Ela só sabe aplicar critérios. A variádica permite passar zero, um ou vários; com zero, todos os posts passam.
+
+Você já usou essa ideia no capítulo de slices, ao passar uma função para `slices.SortFunc`. A biblioteca padrão está cheia delas: `slices.IndexFunc`, `strings.FieldsFunc`, `sort.Search` e, adiante, `http.HandleFunc`.
+
+## Funções anônimas
+
+Uma função sem nome, escrita no lugar onde é usada, é uma **função anônima** (ou literal de função). Serve para critérios pontuais que não merecem uma declaração própria:
+
+```go
+// main.go (trecho)
+comDescricao := filtrar(posts, func(p Post) bool {
+	return p.Descricao != ""
+})
+```
+
+Ela também pode ser chamada imediatamente, `func() { ... }()`, forma que aparece bastante junto com `defer` e, mais adiante, com goroutines.
+
+## Closures: funções que lembram
+
+Uma **closure** é uma função que usa variáveis declaradas fora do seu corpo. Ela não recebe uma cópia: ela **captura a variável**, e a variável continua viva enquanto a closure existir, mesmo depois que a função que a criou já retornou. Isso permite fabricar filtros configurados:
+
+```go
+// filtros.go
+// contendo aprova posts cujo título contém o termo, sem diferenciar maiúsculas.
+func contendo(termo string) FiltroPost {
+	termo = strings.ToLower(termo) // calculado uma vez, não a cada post
+	return func(p Post) bool {
+		return strings.Contains(strings.ToLower(p.Titulo), termo)
+	}
+}
+
+// publicadoApos aprova posts publicados depois do limite.
+func publicadoApos(limite time.Time) FiltroPost {
+	return func(p Post) bool {
+		return p.PublicadoEm.After(limite)
+	}
+}
+
+// doFeed aprova posts de um feed específico.
+func doFeed(feedURL string) FiltroPost {
+	return func(p Post) bool { return p.FeedURL == feedURL }
+}
+
+// nao inverte um filtro.
+func nao(f FiltroPost) FiltroPost {
+	return func(p Post) bool { return !f(p) }
+}
+```
+
+Agora a combinação que antes exigia uma função nova é uma linha:
+
+```go
+// main.go (trecho)
+ontem := time.Now().Add(-24 * time.Hour)
+selecionados := filtrar(posts,
+	publicadoApos(ontem),
+	doFeed("https://go.dev/blog/feed.atom"),
+	nao(contendo("patrocinado")),
+)
+```
+
+Cada chamada a `contendo` cria uma closure com o seu próprio `termo`. Como a closure enxerga a variável, e não um retrato dela, ela também pode **alterar** o que capturou e guardar estado entre chamadas:
+
+```go
+// filtros.go
+// limitar aprova apenas os n primeiros posts que chegam até ele.
+func limitar(n int) FiltroPost {
+	aprovados := 0
+	return func(Post) bool {
+		if aprovados >= n {
+			return false
+		}
+		aprovados++
+		return true
+	}
+}
+```
+
+`filtrar(posts, contendo("go"), limitar(10))` devolve os dez primeiros posts sobre Go. A ordem dos filtros importa: como `filtrar` para no primeiro filtro que reprova, `limitar` só conta os posts que já passaram pelos anteriores. E o valor devolvido por `limitar(10)` só serve para uma filtragem, porque o contador não volta a zero.
+
+<Callout type="warning" title="Closure com estado e concorrência">
+O contador `aprovados` é compartilhado por todas as chamadas da mesma closure. Se duas goroutines chamarem essa closure ao mesmo tempo, as duas leem e escrevem a mesma variável sem sincronização, uma condição de corrida que o `go test -race` detecta. Closures com estado são ótimas em código sequencial; quando entrarem goroutines, proteja o estado com um mutex ou crie uma closure por goroutine.
+</Callout>
+
+## Currying e middleware
+
+**Currying**, no sentido usado no dia a dia de Go, é escrever funções que recebem uma função e devolvem uma função nova, enriquecida com algum comportamento. `nao` acima já é um exemplo: recebe um filtro e devolve o filtro invertido. O uso mais importante desse padrão em back-end é o **middleware**: uma função que embrulha um handler para acrescentar autenticação, log ou medição sem que o handler saiba.
+
+O `agregador` ainda não é servidor, mas o prompt de comandos tem o mesmo problema. Alguns comandos só fazem sentido para um usuário identificado pela chave de API. Em vez de cada comando procurar o usuário, um middleware faz isso uma vez:
+
+```go
+// comandos.go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+// Requisicao é o que o prompt entrega a um comando.
+type Requisicao struct {
+	ChaveAPI string
+	Args     []string
+}
+
+type comando func(req Requisicao) error
+
+// comandoAutenticado é um comando que já recebe o usuário identificado.
+type comandoAutenticado func(req Requisicao, u Usuario) error
+
+// exigirUsuario transforma um comandoAutenticado num comando comum:
+// procura o usuário pela chave e só chama o próximo se ele existir.
+func exigirUsuario(usuarios map[string]Usuario, proximo comandoAutenticado) comando {
+	return func(req Requisicao) error {
+		u, ok := usuarios[req.ChaveAPI]
+		if !ok {
+			return errors.New("chave de API inválida")
+		}
+		return proximo(req, u)
+	}
+}
+
+// comTempo embrulha um comando e imprime quanto ele levou.
+func comTempo(nome string, proximo comando) comando {
+	return func(req Requisicao) error {
+		defer medir(nome)()
+		return proximo(req)
+	}
+}
+
+func meusFeeds(req Requisicao, u Usuario) error {
+	fmt.Printf("feeds de %s: (em breve)\n", u.Nome)
+	return nil
+}
+```
+
+Os comandos ficam num map de nome para função, e a composição acontece no registro:
+
+```go
+// main.go (trecho)
+usuarios := usuariosDeExemplo()
+comandos := map[string]comando{
+	"meus-feeds": comTempo("meus-feeds", exigirUsuario(usuarios, meusFeeds)),
+}
+
+campos := strings.Fields(comando) // ex.: "meus-feeds" ou "filtrar termo=go"
+req := Requisicao{ChaveAPI: os.Getenv("AGREGADOR_CHAVE"), Args: campos[1:]}
+if cmd, ok := comandos[campos[0]]; ok {
+	if err := cmd(req); err != nil {
+		fmt.Println("erro:", err)
+	}
+}
+```
+
+`meusFeeds` não verifica chave nem mede tempo; ele recebe um `Usuario` pronto. Guarde essa forma. No Nível 1, a API terá `type handlerAutenticado func(http.ResponseWriter, *http.Request, database.Usuario)` e um `middlewareAuth` que recebe um `handlerAutenticado` e devolve um `http.HandlerFunc`, exatamente a mesma estrutura de `exigirUsuario`, só que com HTTP no lugar do terminal.
+
+## defer: rodar ao sair
+
+`defer` agenda uma chamada para rodar **quando a função atual retornar**, seja por um `return` qualquer, seja pelo fim do corpo, seja por um panic. É a ferramenta de limpeza de Go: abrir e, na linha seguinte, agendar o fechamento.
+
+```go
+// fontes.go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// carregarURLs lê um arquivo com uma URL de feed por linha,
+// ignorando linhas vazias e comentários iniciados por #.
+func carregarURLs(caminho string) ([]string, error) {
+	f, err := os.Open(caminho)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close() // roda em qualquer saída daqui para baixo
+
+	var urls []string
+	s := bufio.NewScanner(f)
+	for s.Scan() {
+		linha := strings.TrimSpace(s.Text())
+		if linha == "" || strings.HasPrefix(linha, "#") {
+			continue
+		}
+		urls = append(urls, linha)
+	}
+	if err := s.Err(); err != nil {
+		return nil, fmt.Errorf("lendo %s: %w", caminho, err)
+	}
+	return urls, nil
+}
+```
+
+Sem `defer`, cada `return` depois do `Open` precisaria de um `f.Close()` antes, e o próximo `return` que alguém acrescentar vai esquecê-lo. O erro de `Close` é ignorado aqui de propósito: num arquivo aberto só para leitura, falhar ao fechar não perde dados. Num arquivo escrito, o erro de `Close` importa e deve ser verificado.
+
+Três regras definem o comportamento do `defer`:
+
+1. **Os adiamentos rodam em ordem inversa** (pilha): o último `defer` registrado é o primeiro a rodar. Isso fecha recursos na ordem contrária à de abertura, que é o correto.
+2. **Os argumentos são avaliados na hora do `defer`**, não na hora da execução.
+3. **Uma função adiada pode ler e alterar retornos nomeados**, o que permite, por exemplo, acrescentar contexto a qualquer erro que a função devolva.
+
+A regra 2 é o que faz o idioma de medição funcionar:
+
+```go
+// medir.go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+// medir registra o início agora e devolve a função que imprime a duração.
+func medir(nome string) func() {
+	inicio := time.Now()
+	return func() {
+		fmt.Printf("%s levou %s\n", nome, time.Since(inicio))
+	}
+}
+
+// uso: defer medir("listar")()
+```
+
+Em `defer medir("listar")()`, a expressão `medir("listar")` é avaliada imediatamente (marca o início) e o que fica adiado é a chamada da closure devolvida, que calcula a duração na saída. Esquecer os `()` finais adia `medir` inteira, e o início é marcado no fim: a duração sai sempre perto de zero.
+
+<Callout type="warning" title="Argumentos do defer são avaliados na hora">
+Em `total := 0; defer fmt.Println("total:", total); total = 42`, o programa imprime `total: 0`, porque `total` foi lido quando o `defer` foi registrado. Para ver o valor final, adie uma closure, que lê a variável no momento em que roda: `defer func() { fmt.Println("total:", total) }()`.
+</Callout>
+
+A regra 3, com retorno nomeado, permite anotar erros num só lugar:
+
+```go
+// fontes.go
+func importarFeeds(caminho string) (n int, err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("importar feeds de %s: %w", caminho, err)
+		}
+	}()
+
+	urls, err := carregarURLs(caminho)
+	if err != nil {
+		return 0, err
+	}
+	return len(urls), nil
+}
+```
+
+Use com moderação: para a maioria das funções, anotar o erro no próprio `return` é mais claro.
+
+<Callout type="warning" title="defer dentro de laço">
+`defer` roda ao fim da **função**, não ao fim da volta do laço. Um `for` que abre mil arquivos com `defer f.Close()` mantém os mil abertos até a função terminar, e pode esgotar o limite de descritores do sistema. Extraia o corpo do laço para uma função (como `carregarURLs`) e chame-a a cada volta: cada chamada fecha o seu arquivo ao retornar.
+</Callout>
+
+O `defer` também é o único lugar onde `recover` funciona, para capturar um panic. Em código de aplicação isso é raro: a biblioteca `net/http` já recupera panics de handlers para não derrubar o servidor, e o caminho normal de falha em Go continua sendo devolver `error`.
+
+## O que esta versão ainda não faz
+
+Os filtros e comandos trabalham sobre cópias: `Feed` é passado por valor, e um comando que tente incrementar `Seguidores` altera uma cópia que some ao retornar. O map de feeds do capítulo anterior tinha o mesmo problema. O próximo capítulo apresenta ponteiros e o método `func (f *Feed) Seguir()`, que altera o feed de verdade.
+
+## Na entrevista
+
+**O que é uma closure?** Uma função que referencia variáveis do escopo onde foi criada. Ela captura as variáveis (não cópias), que continuam vivas enquanto a closure existir, e pode lê-las e alterá-las entre chamadas.
+
+**O que é uma função de ordem superior?** Uma função que recebe outra função como argumento ou devolve uma função. `slices.SortFunc`, `http.HandleFunc` e um middleware são exemplos.
+
+**Quando os argumentos de uma chamada adiada são avaliados?** No momento em que o `defer` é executado, não quando a chamada adiada roda. Para ler valores atualizados, adie uma closure.
+
+**Em que ordem rodam vários `defer`?** Em ordem inversa à de registro (último a entrar, primeiro a sair), o que fecha recursos na ordem contrária à de abertura.
+
+**Como funciona um middleware em Go?** É uma função que recebe um handler e devolve outro handler que faz algo antes ou depois de chamar o original, como verificar autenticação ou medir tempo. Como entrada e saída têm o mesmo tipo, middlewares se encadeiam.
+
+## Pratique
+
+1. Acrescente o comando `filtrar` ao prompt, que aceita argumentos como `termo=go feed=https://... horas=24` e monta a lista de `FiltroPost` a partir deles antes de chamar `filtrar`.
+2. Escreva `ou(filtros ...FiltroPost) FiltroPost`, que aprova se **algum** filtro aprovar, e use-o para listar posts que mencionam "go" ou "rust".
+3. Escreva `novoContador() func() int`, crie dois contadores e mostre que cada um tem a sua própria contagem. Depois explique, com suas palavras, onde mora a variável capturada.
+4. Envolva todos os comandos do prompt com `comTempo` num só lugar, percorrendo o map `comandos` e substituindo cada valor pela versão embrulhada.
+5. Escreva uma função que abre três arquivos de URLs com `defer` em cada um e imprime uma mensagem em cada `Close` (use uma closure). Confirme a ordem inversa de fechamento.
+
+<Quiz question="O que imprime: x := 1; defer fmt.Println(x); x = 2 ?" options={["2","1","Nada","Não compila"]} answer={1} explanation="Os argumentos da chamada adiada são avaliados quando o defer é registrado, então o valor 1 já foi capturado. Para imprimir 2, seria preciso adiar uma closure que lê x." />
+
+<Quiz question="Duas closures criadas por duas chamadas a limitar(10) compartilham o contador?" options={["Sim, porque são a mesma função","Sim, porque variáveis locais são globais em closures","Só se forem chamadas na mesma goroutine","Não, cada chamada a limitar cria uma variável aprovados nova"]} answer={3} explanation="Cada execução de limitar declara a sua própria variável aprovados, e a closure devolvida captura essa variável específica. Chamadas diferentes geram estados independentes." />
+
+<Quiz question="Por que defer f.Close() dentro de um for que abre muitos arquivos é um problema?" options={["Os arquivos só são fechados quando a função retorna, e ficam todos abertos até lá","O defer não funciona dentro de laços","O Close roda antes do Open","O compilador recusa"]} answer={0} explanation="defer pertence à função, não ao bloco do laço. A solução é mover o corpo do laço para uma função própria, para que cada arquivo seja fechado ao fim de cada chamada." />
+
+## Base no CodeForge
+
+- [Funções em Go](/learn/go/funcoes): sintaxe de funções, variádicas e literais de função.
+- [defer, panic e recover](/learn/go/defer-panic-recover): o mecanismo completo, incluindo `recover`.
+- [Go: Maps](/learn/carreira-go/go-maps): o capítulo anterior, de onde vem o map de usuários por chave.
+- [Go: Ponteiros](/learn/carreira-go/go-ponteiros): o próximo capítulo.
+- [Decorator](/learn/lld/decorator): o padrão de projeto por trás do middleware, em linguagem orientada a objetos.
+
+## Referências
+
+- [Codewalk: First-Class Functions in Go](https://go.dev/doc/codewalk/functions/)
+- [Defer, Panic, and Recover](https://go.dev/blog/defer-panic-and-recover)
+- [A Tour of Go: Function closures](https://go.dev/tour/moretypes/25)
+- [Especificação: instruções defer](https://go.dev/ref/spec#Defer_statements)

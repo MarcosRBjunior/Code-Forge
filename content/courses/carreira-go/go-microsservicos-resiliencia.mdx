@@ -1,0 +1,218 @@
+---
+title: "Microsserviços em Go: retries, circuit breaker e idempotência"
+kind: lesson
+---
+
+Em um único processo, chamar outra função ou falha ou retorna. Quando o `agregador` se divide em serviços — a API, o `cmd/scraper` buscando feeds externos na internet e o `cmd/notificador` consumindo eventos do Kafka para enviar alertas — a rede entra no caminho. Servidores RSS caem por 30 segundos, o serviço de envio de notificações devolve `503` durante um pico, e mensagens do Kafka chegam duplicadas após uma queda do consumidor.
+
+Sem proteção, o código reage do pior jeito possível: um retry imediato em loop multiplica o tráfego sobre um serviço já sufocado (retry storm), uma fila de requisições esperando um serviço morto esgota as goroutines e conexões disponíveis, e processar o mesmo evento duas vezes envia duas notificações para o usuário. Aqui você adiciona três mecanismos essenciais de resiliência ao `agregador`: retries com backoff exponencial e jitter, circuit breaker para falhar rápido quando o destino está fora e idempotência na ponta que recebe.
+
+**Você vai aprender:**
+
+- Diferenciar falhas transitórias (que merecem retry) de falhas permanentes (que nunca devem ser repetidas)
+- Implementar retry com backoff exponencial, jitter e respeito ao `context.Context`
+- Proteger chamadas externas com um circuit breaker (`Closed`, `Open`, `Half-Open`)
+- Garantir idempotência tanto em consumidores Kafka quanto em endpoints HTTP (`Idempotency-Key`)
+- Evitar o efeito cascata combinando timeouts, retries limitados e fallback
+
+## Nem todo erro merece retry
+
+Antes de repetir uma chamada, pergunte: **se eu tentar de novo daqui a 200 ms, o resultado pode mudar?**
+
+- **Faz sentido tentar de novo (transitório):** timeout de rede, `connection reset`, HTTP `429 Too Many Requests` (respeitando `Retry-After`), `502`, `503`, `504`.
+- **Não faz sentido (permanente):** HTTP `400 Bad Request`, `401`, `403`, `404`, `422`, erro de validação de JSON ou URL malformada. Repetir um `400` só desperdiça CPU e rede.
+
+```go
+// internal/resiliencia/retry.go
+package resiliencia
+
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"time"
+)
+
+// ErrPermanente marca erros que não devem ser repetidos.
+type ErrPermanente struct {
+	Err error
+}
+
+func (e ErrPermanente) Error() string { return e.Err.Error() }
+func (e ErrPermanente) Unwrap() error { return e.Err }
+
+func Retry(ctx context.Context, maxTentativas int, base time.Duration, fn func(context.Context) error) error {
+	var err error
+	for tentativa := range maxTentativas {
+		if err = fn(ctx); err == nil {
+			return nil
+		}
+
+		var perm ErrPermanente
+		if errors.As(err, &perm) || tentativa == maxTentativas-1 {
+			return err
+		}
+
+		// Backoff exponencial com full jitter: evita que todas as réplicas
+		// tentem no mesmo milissegundo (thundering herd).
+		teto := base << tentativa
+		if teto > 10*time.Second {
+			teto = 10 * time.Second
+		}
+		espera := time.Duration(rand.Int64N(int64(teto) + 1))
+
+		timer := time.NewTimer(espera)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return err
+}
+```
+
+Dois detalhes críticos nessa função:
+
+1. **Full jitter (`rand.Int64N(int64(teto) + 1)`):** se 500 workers falham juntos às 12:00:00, sem jitter todos voltam exatamente às 12:00:01, 12:00:02 e 12:00:04. O jitter espalha as tentativas no tempo.
+2. **`select` com `ctx.Done()`:** se o cliente HTTP cancelou a requisição ou o prazo global estourou, o retry aborta durante a espera em vez de continuar dormindo. Nunca use `time.Sleep` dentro de código que recebe `context.Context`.
+
+## Circuit breaker: falhar rápido para recuperar
+
+Retry ajuda em soluços curtos. Mas se um provedor de notificações ou um domínio RSS caiu de vez, esperar 3 tentativas de 5 segundos em cada requisição trava todos os workers do `agregador`. O **circuit breaker** observa as falhas recentes e abre o disjuntor quando a taxa de erro passa de um limite:
+
+```text
+   falhas >= limite             passou o cooldown
+[Closed] ─────────────▶ [Open] ───────────────────▶ [Half-Open]
+   ▲   falha imediata       ▲                         │     │
+   │   (sem chamar rede)    └────── falhou ───────────┘     │
+   └────────────────────────── sucesso ─────────────────────┘
+```
+
+- **Closed (fechado):** chamadas passam normalmente; falhas são contadas numa janela.
+- **Open (aberto):** chamadas falham na hora com `ErrCircuitoAberto`, sem tocar na rede. Isso dá fôlego para o destino se recuperar e libera as goroutines do seu serviço.
+- **Half-Open (semi-aberto):** após um intervalo de resfriamento, deixa passar poucas chamadas de teste. Se funcionarem, fecha o circuito; se falharem, abre de novo.
+
+No ecossistema Go, o `github.com/sony/gobreaker/v2` é uma biblioteca madura e enxuta para isso:
+
+```go
+// internal/notificacao/cliente.go
+package notificacao
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/sony/gobreaker/v2"
+	"github.com/seu-usuario/agregador/internal/resiliencia"
+)
+
+type Cliente struct {
+	httpClient *http.Client
+	cb         *gobreaker.CircuitBreaker[[]byte]
+	baseURL    string
+}
+
+func NovoCliente(baseURL string) *Cliente {
+	cb := gobreaker.NewCircuitBreaker[[]byte](gobreaker.Settings{
+		Name:        "servico-notificacao",
+		MaxRequests: 2,                // tentativas permitidas em Half-Open
+		Interval:    30 * time.Second, // janela de contagem em Closed
+		Timeout:     15 * time.Second, // tempo em Open antes de testar Half-Open
+		ReadyToTrip: func(counts gobreaker.Counts) bool {
+			return counts.Requests >= 5 && counts.ConsecutiveFailures >= 5
+		},
+		IsSuccessful: func(err error) bool {
+			// Erros 4xx do cliente não devem abrir o disjuntor do serviço destino.
+			var perm resiliencia.ErrPermanente
+			return err == nil || errors.As(err, &perm)
+		},
+	})
+
+	return &Cliente{
+		httpClient: &http.Client{Timeout: 3 * time.Second},
+		cb:         cb,
+		baseURL:    baseURL,
+	}
+}
+```
+
+Note o `IsSuccessful`: se o usuário cadastrou um endereço de e-mail inválido e o destino devolveu `422`, o serviço destino está saudável — esse erro não deve abrir o circuit breaker para todo mundo. E se o circuit breaker estiver aberto, o consumidor ou a API podem aplicar um **fallback** (por exemplo, registrar métrica e enfileirar para reprocessamento posterior, ou devolver cache antigo na leitura).
+
+<Callout type="warning" title="Ordem certa: Circuit Breaker por fora ou por dentro do Retry?">
+Se você coloca o retry por fora do circuit breaker, 3 tentativas do mesmo pedido contam como 3 falhas imediatas e podem abrir o circuito cedo demais (e continuar tentando quando já abriu). O mais comum é: ou o retry envolve uma chamada única protegida pelo circuit breaker que para imediatamente ao receber `gobreaker.ErrOpenState`, ou o circuit breaker envolve o bloco de retry inteiro contando a operação lógica como uma falha só. Nunca faça retry quando o erro for `ErrOpenState`.
+</Callout>
+
+## Idempotência: seguro para repetir
+
+Se o sistema tem retries e mensageria *at-least-once* (como o outbox + Kafka do capítulo anterior), **a mesma requisição ou evento vai chegar mais de uma vez**. Idempotência significa que executar a operação 1 vez ou 5 vezes produz o mesmo estado final no banco e nos efeitos colaterais.
+
+Há duas formas práticas de implementar no `agregador`:
+
+### 1. No consumidor Kafka (`cmd/notificador`)
+
+Cada evento publicado pelo outbox já tem um `id` único (`UUID`). O consumidor grava o `evento_id` numa tabela `eventos_processados` **dentro da mesma transação** em que grava a notificação:
+
+```sql
+-- sql/queries/notificacoes.sql
+-- name: RegistrarEventoProcessado :execrows
+INSERT INTO eventos_processados (evento_id, processado_em)
+VALUES ($1, NOW())
+ON CONFLICT (evento_id) DO NOTHING;
+```
+
+Se `RegistrarEventoProcessado` retornar `0` linhas afetadas, o evento já foi processado antes: o consumidor faz `CommitRecords` do offset e segue adiante sem enviar a notificação de novo.
+
+### 2. Em endpoints HTTP (`Idempotency-Key`)
+
+Para rotas `POST` críticas (como criação de assinatura ou disparo de cobrança/webhook), o cliente envia o cabeçalho `Idempotency-Key: <uuid>`. O servidor:
+
+1. Confere se já existe um registro com `(usuario_id, chave_idempotencia)` no PostgreSQL ou Redis.
+2. Se existir e o payload for idêntico, devolve a mesma resposta salva (`status` + `body`) sem executar o caso de uso de novo.
+3. Se existir mas o corpo da requisição for diferente, devolve `422` ou `409` avisando que a chave foi reutilizada com outro conteúdo.
+4. Se não existir, executa a operação, salva a resposta e devolve ao cliente.
+
+## Combinando tudo sem criar uma tempestade
+
+Resiliência mal calibrada piora o incidente. Imagine 3 camadas em cadeia (`Gateway -> API -> Serviço B -> Serviço C`), cada uma fazendo 3 retries: uma falha no serviço C vira `3 × 3 × 3 = 27` chamadas multiplicadas na rede.
+
+Regras práticas para evitar isso:
+
+- **Deadline propagado via `context`:** o gateway dá 2 segundos totais. Quando a API gasta 1,2 s, o `ctx` que chega ao Serviço B tem só 800 ms restantes — não há tempo para mais 3 retries de 1 segundo.
+- **Retry apenas na borda mais próxima do erro** (ou com budget limitado, ex.: no máximo 10% do tráfego extra em retries).
+- **Bulkhead (limite de concorrência):** um pool de workers ou semáforo por destino impede que um feed RSS lento ocupe todas as conexões do `cmd/scraper` e atrase os feeds saudáveis.
+
+## Na entrevista
+
+**Qual é a diferença entre retry com backoff exponencial e circuit breaker?** Retry tenta recuperar de falhas rápidas e isoladas espaçando as tentativas com jitter. Circuit breaker detecta quando um destino está fora por mais tempo e para de chamá-lo temporariamente, falhando rápido para preservar recursos locais e dar tempo ao destino se recuperar.
+
+**Por que usar jitter no backoff exponencial?** Sem aleatoriedade, clientes que falharam no mesmo instante acordam no mesmo instante a cada rodada de retry, criando picos sincronizados (thundering herd) que impedem o serviço destino de se recuperar.
+
+**Como garantir idempotência em um consumidor de eventos?** Usando um identificador único por evento (`evento_id`) e uma tabela de controle (`ON CONFLICT DO NOTHING`) na mesma transação ACID da escrita de negócio — ou usando chaves naturais únicas (como `(feed_id, url_post)` no scraper).
+
+## Pratique
+
+1. Envolva o `http.Client` do `cmd/scraper` com a função `Retry` acima, tratando `429` e `5xx` como transitórios e `404`/`400` como `ErrPermanente`.
+2. Escreva um teste com `httptest.NewServer` que devolve `503` nas duas primeiras chamadas e `200` na terceira, e verifique que o `Retry` tem sucesso; depois teste com `400` e garanta que só foi feita 1 chamada.
+3. Adicione uma tabela `eventos_processados` ao `cmd/notificador` e teste enviar o mesmo `evento.ID` duas vezes, conferindo que apenas uma notificação é gravada.
+
+<Quiz question="Por que uma função de retry em Go deve esperar usando select com timer.C e ctx.Done() em vez de time.Sleep?" options={["Porque time.Sleep trava todas as goroutines do processo","Porque time.Sleep ignora o cancelamento e o deadline do context, mantendo a goroutine bloqueada mesmo depois que o cliente desistiu","Porque time.Sleep não aceita time.Duration","Porque select consome menos memória no heap"]} answer={1} explanation="Se o context for cancelado durante o backoff, o select retorna ctx.Err() imediatamente em vez de desperdiçar tempo e recursos esperando o timer terminar." />
+
+<Quiz question="Em um circuit breaker, o que significa o estado Half-Open (semi-aberto)?" options={["O serviço aceita apenas requisições GET","O circuito deixa passar todas as requisições, mas registra logs extras","Após o tempo de espera em Open, o circuito permite poucas chamadas de teste para decidir se fecha novamente ou volta para Open","Metade das réplicas do serviço foi desligada"]} answer={2} explanation="Half-Open é a fase de sondagem: se as chamadas de teste tiverem sucesso, o disjuntor volta para Closed; se falharem, retorna para Open por mais um período." />
+
+<Quiz question="Um serviço A chama o serviço B por HTTP e recebe 400 Bad Request porque faltou um campo obrigatório no JSON. O que o cliente em A deve fazer?" options={["Fazer retry com backoff exponencial por 5 tentativas","Abrir o circuit breaker imediatamente","Não fazer retry e tratar como erro permanente de contrato ou entrada","Aumentar o timeout da requisição"]} answer={2} explanation="Erros 4xx (exceto 408 e 429) indicam problema na própria requisição; repetir a mesma chamada vai falhar sempre." />
+
+## Base no CodeForge
+
+- [Mensageria com Go e Kafka: eventos e o padrão outbox](/learn/carreira-go/go-mensageria-kafka-outbox): de onde vêm as mensagens entregues pelo menos uma vez que exigem idempotência.
+- [Go: context, timeouts, cancelamento e graceful shutdown](/learn/carreira-go/go-context-timeouts-graceful-shutdown): a base de propagação de prazos usada nos retries.
+- [Go: Padrões de concorrência com worker pools, pipelines e errgroup](/learn/carreira-go/go-padroes-concorrencia-worker-pools-pipelines): como limitar concorrência (bulkhead) nos workers.
+
+## Referências
+
+- [AWS Architecture Blog: Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/)
+- [Martin Fowler: Circuit Breaker](https://martinfowler.com/bliki/CircuitBreaker.html)
+- [sony/gobreaker no GitHub](https://github.com/sony/gobreaker)

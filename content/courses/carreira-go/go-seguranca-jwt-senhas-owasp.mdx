@@ -1,0 +1,512 @@
+---
+title: "Go: Segurança com senhas, JWT, rate limiting e OWASP"
+kind: lesson
+---
+
+O `agregador` do Nível 1 confia demais. A chave de API fica em texto puro no banco, e um backup vazado entrega o acesso de todos os usuários. Não existe senha: quem perde a chave perde a conta. Um cliente pode mandar um corpo de 2 GB ou dez mil requisições por segundo. E o pior caso é silencioso: o scraper baixa qualquer URL que um usuário cadastrar, então `POST /v1/feeds` com `http://169.254.169.254/` faz o seu servidor buscar as credenciais da nuvem no endpoint de metadados, e `http://localhost:5432` sonda o próprio banco. Isso tem nome, SSRF, e está na lista OWASP das falhas mais exploradas em APIs.
+
+Aqui o `agregador` ganha cadastro com e-mail e senha (bcrypt), login que emite JWT com algoritmo fixado, chave de API guardada como hash, limite de tamanho de corpo, rate limit por IP e, com destaque, um cliente HTTP que se recusa a conectar em endereços internos. No fim, a OWASP API Security Top 10 vira um checklist aplicado ao projeto, e o `govulncheck` passa a vigiar as dependências.
+
+**Você vai aprender:**
+
+- Guardar senhas com bcrypt e entender por que chaves de API usam SHA-256
+- Emitir e validar JWT com `golang-jwt/jwt/v5`, fixando o algoritmo e exigindo expiração
+- Limitar corpo com `http.MaxBytesReader` e taxa por IP com `golang.org/x/time/rate`
+- Bloquear SSRF verificando o IP resolvido no `net.Dialer.Control`
+- Aplicar headers de segurança, revisar a API pela OWASP API Top 10 e rodar `govulncheck`
+
+## Senhas com bcrypt
+
+Senha não se guarda, nem cifrada: guarda-se um **hash lento com sal**. Lento porque, se o banco vazar, o atacante vai testar bilhões de senhas candidatas contra cada hash, e cada tentativa precisa custar caro. Com sal (um valor aleatório por senha, guardado junto do hash) porque, sem ele, duas pessoas com a mesma senha teriam o mesmo hash, e tabelas pré-calculadas funcionariam. O bcrypt faz as duas coisas e codifica custo, sal e hash numa string só, como `$2a$12$...`. O argon2id (`golang.org/x/crypto/argon2`) é a recomendação mais moderna da OWASP por também custar memória; o bcrypt continua aceito e é mais simples de configurar.
+
+```sql
+-- sql/schema/007_usuarios_email_senha.sql
+-- +goose Up
+ALTER TABLE usuarios ADD COLUMN email TEXT UNIQUE;
+ALTER TABLE usuarios ADD COLUMN senha_hash TEXT;
+
+-- +goose Down
+ALTER TABLE usuarios DROP COLUMN senha_hash;
+ALTER TABLE usuarios DROP COLUMN email;
+```
+
+As colunas são opcionais porque já existem usuários sem e-mail; por isso o sqlc as gera como `sql.NullString`. O código de senha vive no pacote `internal/auth`, ao lado de `ObterChaveAPI`:
+
+```go
+// internal/auth/senha.go
+package auth
+
+import (
+	"errors"
+	"sync"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+const custoBcrypt = 12 // cada +1 dobra o tempo; meça no seu hardware (alvo: ~250 ms)
+
+var ErrSenhaInvalida = errors.New("a senha deve ter entre 12 e 72 bytes")
+
+func GerarHashSenha(senha string) (string, error) {
+	if len(senha) < 12 || len(senha) > 72 {
+		return "", ErrSenhaInvalida
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(senha), custoBcrypt)
+	if err != nil {
+		return "", err
+	}
+	return string(hash), nil
+}
+
+func ConferirSenha(hash, senha string) error {
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(senha))
+}
+
+// hashFalso é usado quando o e-mail não existe, para o login levar o mesmo
+// tempo nos dois casos e não revelar quais e-mails têm conta.
+var hashFalso = sync.OnceValue(func() []byte {
+	// Com custo constante e válido, GenerateFromPassword não falha.
+	hash, _ := bcrypt.GenerateFromPassword([]byte("senha-que-ninguem-usa"), custoBcrypt)
+	return hash
+})
+
+func SimularConferenciaSenha(senha string) {
+	// O resultado é descartado de propósito: só o tempo gasto importa.
+	_ = bcrypt.CompareHashAndPassword(hashFalso(), []byte(senha))
+}
+```
+
+O bcrypt só considera os primeiros 72 bytes da senha, e o `GenerateFromPassword` atual recusa senhas maiores com erro. A validação explícita deixa a regra visível e devolve uma mensagem útil. Repare que são **bytes**: em UTF-8, "ã" ocupa dois. Para o mínimo, as diretrizes atuais do NIST (SP 800-63B) priorizam comprimento e a recusa de senhas vazadas em vez de regras como "um número e um símbolo".
+
+## A chave de API como hash
+
+A chave de API tem um problema parecido com a senha (vazou o banco, vazaram as chaves) e uma diferença decisiva: ela é gerada pelo servidor com 128 bits de aleatoriedade, não escolhida por uma pessoa. Não há dicionário para testar, então um hash rápido como SHA-256 basta, e ele tem a propriedade que o bcrypt não tem: é determinístico, o que permite buscar o usuário pelo hash com o índice do `UNIQUE`.
+
+```sql
+-- sql/schema/008_chave_api_hash.sql
+-- +goose Up
+ALTER TABLE usuarios ALTER COLUMN chave_api DROP DEFAULT;
+UPDATE usuarios SET chave_api = encode(sha256(chave_api::bytea), 'hex');
+ALTER TABLE usuarios RENAME COLUMN chave_api TO chave_api_hash;
+
+-- +goose Down
+-- Um hash não devolve a chave: o Down gera chaves novas e invalida as atuais.
+ALTER TABLE usuarios RENAME COLUMN chave_api_hash TO chave_api;
+UPDATE usuarios SET chave_api = encode(sha256(random()::text::bytea), 'hex');
+```
+
+O `UPDATE` converte as chaves existentes no lugar, e os clientes continuam funcionando: o Go passa a aplicar o mesmo SHA-256 à chave recebida antes de buscar. A geração sai do banco e vem para o Go, porque só no momento da criação o servidor conhece a chave em texto puro:
+
+```go
+// internal/auth/chave.go
+package auth
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+)
+
+// GerarChaveAPI devolve a chave (mostrada uma única vez ao usuário) e o hash (guardado).
+func GerarChaveAPI() (chave, hash string) {
+	chave = "agr_" + rand.Text() // Go 1.24+: 26 caracteres base32, 128 bits
+	return chave, HashChaveAPI(chave)
+}
+
+func HashChaveAPI(chave string) string {
+	soma := sha256.Sum256([]byte(chave))
+	return hex.EncodeToString(soma[:])
+}
+```
+
+O prefixo `agr_` não é enfeite: ferramentas de varredura de segredos (como o secret scanning do GitHub) reconhecem padrões assim e avisam quando alguém comita uma chave. As queries mudam para `CriarUsuario` receber `email`, `senha_hash` e `chave_api_hash`, `ObterUsuarioPorChaveAPI` buscar por `chave_api_hash`, e entram `ObterUsuarioPorEmail` e `ObterUsuarioPorID`.
+
+<Callout type="warning" title="A conversão para JSON não pode vazar hashes">
+O `converterUsuario` do Nível 1 copiava `ChaveApi` para a resposta. Agora esse campo é um hash, e expor `senha_hash` ou `chave_api_hash` em `GET /v1/usuarios` é a falha que a OWASP chama de autorização no nível de propriedade. Remova os dois do tipo JSON; só o `handlerCriarUsuario` devolve a chave em texto puro, uma vez, num campo `chave_api` fora do tipo `Usuario`.
+</Callout>
+
+## Login com JWT
+
+Chave de API é ótima para scripts. Para um front-end, o fluxo comum é login com e-mail e senha que devolve um token de vida curta. Um JWT é um JSON assinado: o servidor confere a assinatura com o segredo e confia no conteúdo (quem é o usuário, quando expira) sem consultar o banco para validar o token.
+
+```go
+// internal/auth/jwt.go
+package auth
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+)
+
+const emissor = "agregador"
+
+func GerarJWT(usuarioID uuid.UUID, segredo []byte, validade time.Duration) (string, error) {
+	agora := time.Now()
+	claims := jwt.RegisteredClaims{
+		Issuer:    emissor,
+		Subject:   usuarioID.String(),
+		IssuedAt:  jwt.NewNumericDate(agora),
+		ExpiresAt: jwt.NewNumericDate(agora.Add(validade)),
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(segredo)
+}
+
+func ValidarJWT(token string, segredo []byte) (uuid.UUID, error) {
+	claims := &jwt.RegisteredClaims{}
+	_, err := jwt.ParseWithClaims(token, claims,
+		func(*jwt.Token) (any, error) { return segredo, nil },
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer(emissor),
+		jwt.WithExpirationRequired(),
+		jwt.WithLeeway(30*time.Second),
+	)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("token inválido: %w", err)
+	}
+	return uuid.Parse(claims.Subject)
+}
+```
+
+`WithValidMethods` é a linha mais importante. O cabeçalho do JWT diz qual algoritmo foi usado, e ele é controlado por quem envia o token. Sem fixar o algoritmo, ataques clássicos trocam para `none` (sem assinatura) ou confundem HMAC com RSA, usando a chave pública como segredo. `WithExpirationRequired` recusa tokens sem `exp`, e o pequeno `WithLeeway` tolera relógios levemente dessincronizados.
+
+O segredo vem da configuração: `JWT_SEGREDO` entra no `internal/config` como obrigatória, com pelo menos 32 bytes, e `JWT_VALIDADE` com padrão de uma hora. O `apiConfig` ganha os campos `SegredoJWT []byte` e `ValidadeJWT time.Duration`. O handler de `POST /v1/login`:
+
+```go
+// handler_login.go
+func (apiCfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
+	var params struct {
+		Email string `json:"email"`
+		Senha string `json:"senha"`
+	}
+	if err := decodificarJSON(w, r, &params); err != nil {
+		responderErroDecodificacao(w, err)
+		return
+	}
+
+	email := strings.ToLower(strings.TrimSpace(params.Email))
+	usuario, err := apiCfg.DB.ObterUsuarioPorEmail(r.Context(), sql.NullString{String: email, Valid: true})
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		responderErroInterno(w, r, err)
+		return
+	}
+	if err != nil || !usuario.SenhaHash.Valid {
+		auth.SimularConferenciaSenha(params.Senha)
+		responderErro(w, http.StatusUnauthorized, "e-mail ou senha incorretos")
+		return
+	}
+	if err := auth.ConferirSenha(usuario.SenhaHash.String, params.Senha); err != nil {
+		responderErro(w, http.StatusUnauthorized, "e-mail ou senha incorretos")
+		return
+	}
+
+	token, err := auth.GerarJWT(usuario.ID, apiCfg.SegredoJWT, apiCfg.ValidadeJWT)
+	if err != nil {
+		responderErroInterno(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store") // token não fica em cache de proxy
+	responderJSON(w, http.StatusOK, map[string]any{"token": token, "tipo": "Bearer"})
+}
+```
+
+A mensagem é a mesma para e-mail inexistente e senha errada, e o tempo também (graças à conferência simulada): o endpoint não serve para descobrir quem tem conta. O `middlewareAuth` passa a aceitar os dois formatos, e a lógica sai para um método `autenticar`, que o capítulo de OpenAPI reaproveita:
+
+```go
+// middleware_auth.go
+var errNaoAutenticado = errors.New("não autenticado")
+
+func (apiCfg *apiConfig) autenticar(r *http.Request) (database.Usuario, error) {
+	var (
+		usuario database.Usuario
+		err     error
+	)
+	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		id, errToken := auth.ValidarJWT(token, apiCfg.SegredoJWT)
+		if errToken != nil {
+			return usuario, fmt.Errorf("%w: %w", errNaoAutenticado, errToken)
+		}
+		usuario, err = apiCfg.DB.ObterUsuarioPorID(r.Context(), id)
+	} else {
+		chave, errChave := auth.ObterChaveAPI(r.Header)
+		if errChave != nil {
+			return usuario, fmt.Errorf("%w: %w", errNaoAutenticado, errChave)
+		}
+		usuario, err = apiCfg.DB.ObterUsuarioPorChaveAPI(r.Context(), auth.HashChaveAPI(chave))
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return usuario, errNaoAutenticado
+	}
+	return usuario, err
+}
+```
+
+O `middlewareAuth` fica com três linhas de decisão sobre o resultado de `autenticar`: `errors.Is(err, errNaoAutenticado)` responde 401, outro erro vira `responderErroInterno` (banco fora do ar não é culpa do cliente) e o sucesso chama o handler com o usuário.
+
+## Limites de corpo e de taxa
+
+`json.NewDecoder(r.Body).Decode` lê enquanto houver bytes. `http.MaxBytesReader` corta a leitura num limite e devolve `*http.MaxBytesError`, que vira 413. O mesmo helper recusa campos desconhecidos (um cliente que manda `"id"` ou `"usuario_id"` no corpo não consegue sobrescrever nada, e erros de digitação aparecem) e lixo depois do objeto:
+
+```go
+// json.go
+const tamanhoMaximoCorpo = 1 << 20 // 1 MiB
+
+func decodificarJSON(w http.ResponseWriter, r *http.Request, destino any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, tamanhoMaximoCorpo)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(destino); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("o corpo deve conter um único objeto JSON")
+	}
+	return nil
+}
+
+func responderErroDecodificacao(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		responderErro(w, http.StatusRequestEntityTooLarge, "corpo da requisição grande demais")
+		return
+	}
+	responderErro(w, http.StatusBadRequest, "JSON inválido: "+err.Error())
+}
+```
+
+Para a taxa, `rate.Limiter` implementa o token bucket: o balde enche a uma taxa fixa até um máximo (a rajada), e cada requisição gasta uma ficha. Um limitador por IP, guardado num map com mutex. Uma goroutine (`limparPeriodicamente`, um `select` entre `ctx.Done()` e um ticker de um minuto, no mesmo formato do scraper) apaga os IPs inativos, senão o map cresce sem fim:
+
+```go
+// middleware_limite.go
+type limitadorPorIP struct {
+	mu       sync.Mutex
+	clientes map[string]*clienteLimitado
+	taxa     rate.Limit
+	rajada   int
+}
+
+type clienteLimitado struct {
+	limitador *rate.Limiter
+	vistoEm   time.Time
+}
+
+func novoLimitadorPorIP(ctx context.Context, taxa rate.Limit, rajada int) *limitadorPorIP {
+	l := &limitadorPorIP{clientes: make(map[string]*clienteLimitado), taxa: taxa, rajada: rajada}
+	go l.limparPeriodicamente(ctx) // a cada minuto, remove IPs sem acesso há 3 minutos; para pelo ctx
+	return l
+}
+
+func (l *limitadorPorIP) permitir(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	c, ok := l.clientes[ip]
+	if !ok {
+		c = &clienteLimitado{limitador: rate.NewLimiter(l.taxa, l.rajada)}
+		l.clientes[ip] = c
+	}
+	c.vistoEm = time.Now()
+	return c.limitador.Allow()
+}
+
+func (l *limitadorPorIP) middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			ip = r.RemoteAddr
+		}
+		if !l.permitir(ip) {
+			w.Header().Set("Retry-After", "1")
+			responderErro(w, http.StatusTooManyRequests, "muitas requisições, tente de novo em instantes")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+Nas rotas, um limite geral de 10 requisições por segundo com rajada de 20 no `v1Router`, e um bem mais duro só para o login, contra tentativa de senhas: `v1Router.With(limiteLogin.middleware).Post("/login", apiCfg.handlerLogin)`, com `rate.Every(10*time.Second)` e rajada 5.
+
+<Callout type="warning" title="Atrás de um proxy, RemoteAddr é o proxy">
+Em produção (Azure Container Apps, Kubernetes com ingress, Cloudflare), `r.RemoteAddr` é o IP do balanceador, e todos os clientes dividem o mesmo balde. A tentação é ler `X-Forwarded-For`, mas qualquer cliente pode enviar esse header com o valor que quiser e ganhar um balde novo por requisição. Só confie nele quando o proxy à frente sobrescreve o header, e use o valor que **o seu** proxy acrescentou (o último da lista), não o primeiro. O `middleware.RealIP` do chi confia cegamente e só é seguro nessa configuração.
+</Callout>
+
+## SSRF: o scraper não pode visitar a sua rede
+
+Server-Side Request Forgery é fazer o servidor enviar uma requisição em nome do atacante. O `agregador` é o alvo ideal: a URL do feed vem do usuário, e o scraper a busca de dentro da sua rede, onde estão o banco, o Redis, painéis administrativos sem senha e, em nuvem, o endpoint de metadados `169.254.169.254`, que entrega credenciais temporárias da máquina. O vazamento da Capital One em 2019 começou exatamente assim.
+
+Validar a URL no cadastro não basta. Há formas demais de esconder um endereço interno: `http://2130706433/` (127.0.0.1 em decimal), `http://[::ffff:127.0.0.1]/`, um domínio público que resolve para `10.0.0.5`, um redirect 302 de um site legítimo para `http://localhost`, ou um DNS que responde um IP público no cadastro e um privado na busca (DNS rebinding). A defesa confiável fica no último momento possível: **depois da resolução de DNS, antes do `connect`**. É exatamente onde roda o `Control` do `net.Dialer`:
+
+```go
+// ssrf.go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"syscall"
+	"time"
+)
+
+var ErrDestinoBloqueado = errors.New("destino bloqueado")
+
+// Faixas especiais que os métodos de netip.Addr não cobrem.
+var faixasBloqueadas = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),     // esta rede
+	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT, usado internamente por nuvens
+	netip.MustParsePrefix("192.0.0.0/24"),  // atribuições de protocolo
+	netip.MustParsePrefix("198.18.0.0/15"), // testes de desempenho
+	netip.MustParsePrefix("240.0.0.0/4"),   // reservado
+	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64: embute um IPv4
+}
+
+func enderecoPublico(ip netip.Addr) bool {
+	ip = ip.Unmap() // ::ffff:127.0.0.1 vira 127.0.0.1
+	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	for _, faixa := range faixasBloqueadas {
+		if faixa.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// controleSSRF roda para cada conexão, com o IP já resolvido (inclusive em redirects).
+func controleSSRF(network, address string, _ syscall.RawConn) error {
+	if network != "tcp4" && network != "tcp6" {
+		return fmt.Errorf("%w: rede %s", ErrDestinoBloqueado, network)
+	}
+	destino, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrDestinoBloqueado, err)
+	}
+	if !enderecoPublico(destino.Addr()) {
+		return fmt.Errorf("%w: %s não é público", ErrDestinoBloqueado, destino.Addr())
+	}
+	if p := destino.Port(); p != 80 && p != 443 {
+		return fmt.Errorf("%w: porta %d", ErrDestinoBloqueado, p)
+	}
+	return nil
+}
+
+func novoClienteHTTPSeguro(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second, Control: controleSSRF}
+	transporte := &http.Transport{
+		Proxy:                 nil, // sem proxy: com ele, o Control veria o IP do proxy, não o do destino
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transporte,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("redirecionamentos demais")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("%w: esquema %s", ErrDestinoBloqueado, req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
+```
+
+No `rss.go`, `clienteRSS` passa a ser `novoClienteHTTPSeguro(10 * time.Second)`, e o corpo é lido com `io.LimitReader(resp.Body, tamanhoMaximoFeed+1)` (5 MiB, por exemplo), com erro se passar do limite: um "feed" infinito não pode esgotar a memória. O `Control` recebe `tcp4` ou `tcp6` mesmo quando você disca `tcp`, e o endereço já é IP e porta, nunca um nome. Por isso a verificação vale para qualquer grafia da URL, para cada redirect (cada salto abre uma conexão nova pelo mesmo dialer) e para o DNS rebinding (o IP conferido é o IP conectado). A restrição de portas 80 e 443 é uma escolha conservadora; relaxe-a se precisar de feeds em portas altas.
+
+<Callout type="warning" title="O cliente seguro quebra testes com httptest, e isso é bom">
+`httptest.NewServer` escuta em `127.0.0.1`, que o `controleSSRF` bloqueia. Não afrouxe o controle com uma variável de ambiente "modo teste", que um dia vai parar em produção. Injete o cliente: os testes de `urlParaFeed` usam `httptest.Server.Client()`, e um teste dedicado confere que o cliente seguro **recusa** o servidor local com `errors.Is(err, ErrDestinoBloqueado)`. No capítulo de arquitetura, o cliente vira dependência explícita do pacote `rss`.
+</Callout>
+
+## Headers de segurança
+
+Uma API JSON não renderiza HTML, mas um navegador pode ser induzido a interpretar uma resposta como página. Um middleware `middlewareHeadersSeguranca(producao bool)`, no topo do roteador, define quatro headers que fecham essas portas a custo zero:
+
+- `X-Content-Type-Options: nosniff`: o navegador não tenta adivinhar o tipo, e JSON nunca vira HTML.
+- `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`: nada executa e a resposta não pode ser embutida em outra página.
+- `Referrer-Policy: no-referrer`: URLs da API não vazam para terceiros.
+- `Strict-Transport-Security: max-age=63072000; includeSubDomains`, só em produção: o navegador passa a usar apenas HTTPS.
+
+O CORS continua restrito à lista `CORS_ORIGENS`, nunca `*` com credenciais. Como a autenticação vai em header e não em cookie, a API não é vulnerável a CSRF; se um dia usar cookies, o `http.CrossOriginProtection` (Go 1.25) resolve com os headers `Sec-Fetch-Site` do navegador.
+
+## A OWASP API Top 10 como checklist
+
+A OWASP API Security Top 10 (edição 2023) lista as falhas mais comuns em APIs. Aplicada ao `agregador`:
+
+| Risco | Onde aparece no projeto | Proteção |
+|---|---|---|
+| API1 Autorização no nível de objeto | Excluir a inscrição de outra pessoa | `ExcluirInscricao` filtra por `id` **e** `usuario_id`; 404 para os dois casos |
+| API2 Autenticação quebrada | Login, JWT, chaves | bcrypt, algoritmo fixado, `exp` obrigatório, rate limit no login |
+| API3 Autorização no nível de propriedade | Hashes na resposta, campos extras no corpo | Tipos JSON sem hashes, `DisallowUnknownFields` |
+| API4 Consumo irrestrito de recursos | Corpos e listas grandes, rajadas | `MaxBytesReader`, `limite` até 100, rate limit, timeouts |
+| API7 SSRF | URL de feed vinda do usuário | `controleSSRF` no dialer, sem proxy, redirects limitados |
+| API8 Configuração insegura | CORS, headers, mensagens de erro | Lista de origens, headers de segurança, erro genérico no 500 |
+| API9 Inventário inadequado | Rotas esquecidas e sem documentação | Contrato OpenAPI, próximo capítulo |
+| API10 Consumo inseguro de APIs | XML de terceiros | Limite de tamanho; `encoding/xml` não resolve entidades externas (sem XXE) |
+
+## govulncheck
+
+A última camada é saber quando uma dependência (ou a própria biblioteca padrão) tem uma vulnerabilidade conhecida. O `govulncheck` cruza o código com o banco de vulnerabilidades do Go e, diferente de scanners que só leem o `go.mod`, aponta apenas as que o seu código **realmente chama**, com o caminho de chamada e a versão que corrige:
+
+```bash
+go install golang.org/x/vuln/cmd/govulncheck@latest
+govulncheck ./...
+```
+
+A correção quase sempre é `go get modulo@versao` ou atualizar o Go. O capítulo de CI coloca esse comando no pipeline.
+
+## O que esta versão ainda não faz
+
+A API ficou mais segura, mas o contrato dela só existe no código: o front-end descobre os campos lendo handlers, não há lugar que liste as rotas, os formatos de erro e os dois esquemas de autenticação. O próximo capítulo escreve o `openapi.yaml`, gera tipos e a interface do servidor com `oapi-codegen` e publica a documentação navegável em `/docs`.
+
+## Na entrevista
+
+**Por que bcrypt para senha e SHA-256 para chave de API?** Senhas têm pouca entropia e são atacadas por dicionário, então precisam de um hash lento com sal. Chaves geradas com 128 bits de aleatoriedade não têm dicionário possível, e um hash rápido e determinístico permite buscar a chave por índice.
+
+**Qual o erro mais perigoso ao validar JWT?** Aceitar o algoritmo declarado no cabeçalho do próprio token. Sem fixar o algoritmo esperado, um atacante usa `none` ou troca RSA por HMAC. Também é preciso exigir e conferir `exp`.
+
+**O que é SSRF e como você mitiga em Go?** É induzir o servidor a fazer requisições para destinos escolhidos pelo atacante, normalmente internos. A mitigação robusta verifica o IP resolvido no `Control` do `net.Dialer`, bloqueando loopback, privados, link-local e faixas especiais, sem proxy, com redirects limitados e limite de tamanho da resposta.
+
+**Como implementar rate limit por IP?** Com um token bucket por cliente (`rate.Limiter`) num map protegido por mutex e limpo periodicamente. Em produção com várias réplicas, o estado vai para um armazenamento compartilhado como o Redis, e atrás de proxy o IP precisa vir de um header confiável.
+
+**Para que serve o govulncheck?** Para detectar vulnerabilidades conhecidas nas dependências e na biblioteca padrão que o código de fato alcança, reduzindo falsos positivos em relação a scanners que só leem a lista de módulos.
+
+## Pratique
+
+1. Escreva a tabela de testes de `enderecoPublico` com `127.0.0.1`, `10.1.2.3`, `169.254.169.254`, `::1`, `::ffff:10.0.0.1`, `fd00::1`, `100.64.0.1` (todos falsos) e `8.8.8.8`, `2606:4700:4700::1111` (verdadeiros).
+2. Teste o SSRF de ponta a ponta: cadastre um feed com `http://localhost:8080/v1/healthz` e confira no log do scraper o erro `destino bloqueado`. Depois tente com um redirect de um serviço público para `http://127.0.0.1`.
+3. Atualize `handlerCriarUsuario` para exigir `email` e `senha`, gerar a chave com `auth.GerarChaveAPI` e responder 201 com `chave_api` uma única vez; cubra o 409 de e-mail duplicado com o `traduzirErroBanco` do capítulo de erros.
+4. Crie `POST /v1/usuarios/chave` (autenticada) que gera uma chave nova e invalida a anterior, e explique por que esse fluxo de rotação é necessário quando as chaves só existem como hash.
+
+<Quiz question="Por que a verificação anti-SSRF fica no Control do net.Dialer e não só na validação da URL no cadastro?" options={["Porque o Control roda mais rápido","Porque a validação no cadastro exige acesso ao banco","Porque o Control confere o IP efetivamente conectado, cobrindo DNS rebinding, redirects e grafias alternativas do endereço","Porque URLs não podem ser validadas em Go"]} answer={2} explanation="Entre o cadastro e a busca, o DNS pode mudar e o servidor pode redirecionar. O Control recebe o IP e a porta já resolvidos, imediatamente antes do connect, para cada conexão." />
+
+<Quiz question="O que jwt.WithValidMethods protege?" options={["Impede que o token declare um algoritmo diferente do esperado, como none","Garante que o token não expirou","Criptografa o conteúdo do token","Limita o tamanho do token"]} answer={0} explanation="O algoritmo vem no cabeçalho do token, controlado pelo cliente. Fixar os métodos aceitos fecha os ataques de alg none e de confusão entre HMAC e RSA." />
+
+<Quiz question="Qual status o decodificarJSON leva a responder quando o corpo passa de 1 MiB?" options={["400 Bad Request","422 Unprocessable Entity","429 Too Many Requests","413 Content Too Large"]} answer={3} explanation="http.MaxBytesReader devolve *http.MaxBytesError ao passar do limite, e o helper usa errors.As para responder 413, separando esse caso de um JSON malformado." />
+
+## Base no CodeForge
+
+- [Armazenamento de senhas](/learn/system-design/armazenamento-de-senhas): hash lento, sal e pepper com mais profundidade.
+- [Autenticação e autorização](/learn/system-design/autenticacao-autorizacao): sessões, tokens e o papel do JWT.
+- [Rate limiter concorrente](/learn/concorrencia/rate-limiter-concorrente): o token bucket por dentro.
+- [DNS](/learn/redes/dns): a resolução que o DNS rebinding explora.
+- [Go: Documentando a API com OpenAPI](/learn/carreira-go/go-documentando-apis-openapi): o próximo capítulo.
+
+## Referências
+
+- [OWASP API Security Top 10 (2023)](https://owasp.org/API-Security/editions/2023/en/0x11-t10/)
+- [Pacote golang-jwt/jwt/v5](https://pkg.go.dev/github.com/golang-jwt/jwt/v5)
+- [Pacote golang.org/x/time/rate](https://pkg.go.dev/golang.org/x/time/rate)
+- [Pacote net: Dialer.Control](https://pkg.go.dev/net#Dialer)
+- [Vulnerability Management for Go](https://go.dev/doc/security/vuln/)
