@@ -1,0 +1,467 @@
+---
+title: "Go: Documentando a API com OpenAPI"
+kind: lesson
+---
+
+Até aqui, quem quer usar a API do `agregador` precisa ler os handlers para descobrir que o campo é `feed_id` e não `feedId`, que `limite` vai até 100, que a exclusão devolve 204 e que existem dois jeitos de autenticar. Um README com exemplos ajuda por uma semana; depois alguém acrescenta um campo, esquece o README, e a documentação passa a mentir, o que é pior do que não existir. O que falta é um **contrato**: uma descrição da API que máquinas leem, que gera documentação, clientes e testes, e que o compilador obriga o servidor a cumprir.
+
+O padrão de mercado para esse contrato é o OpenAPI. Aqui você escreve o `openapi.yaml` do `agregador` à mão (spec-first), gera com o `oapi-codegen` os tipos e a interface de servidor para o chi, liga os handlers existentes a essa interface com uma verificação em tempo de compilação e publica a documentação navegável em `/docs` com o Scalar. A especificação passa a ser a fonte da verdade, e o código, a implementação dela.
+
+**Você vai aprender:**
+
+- A estrutura de um documento OpenAPI: caminhos, operações, parâmetros, schemas, respostas e esquemas de segurança
+- A diferença entre spec-first e code-first, e quando escolher cada um
+- Gerar tipos e a interface do servidor chi com `oapi-codegen` e `go generate`
+- Garantir em tempo de compilação que o servidor implementa todas as operações do contrato
+- Servir a especificação e uma documentação interativa em `/docs`
+
+## Spec-first ou code-first
+
+Há dois caminhos para ter uma especificação OpenAPI:
+
+- **Code-first**: você escreve os handlers e anotações (comentários ou tipos), e uma ferramenta extrai a especificação. O `swaggo/swag` é o mais conhecido em Go: comentários como `// @Router /posts [get]` acima do handler e `swag init` gera o arquivo (a versão estável ainda produz Swagger 2.0, o formato anterior ao OpenAPI 3). O `huma` faz o mesmo a partir dos tipos Go e gera OpenAPI 3.1.
+- **Spec-first** (ou design-first): você escreve a especificação, discute com quem vai consumir a API e só então implementa, com código gerado garantindo que a implementação segue o contrato.
+
+Code-first é mais rápido para começar e mantém tudo num lugar só, mas o contrato vira efeito colateral do código: uma refatoração inocente muda a API sem ninguém perceber. Spec-first custa escrever YAML, e em troca o contrato é revisado como contrato, o front-end pode trabalhar em paralelo com um mock gerado da especificação, e mudanças incompatíveis aparecem no diff do `openapi.yaml`. Para uma API com mais de um consumidor, spec-first é a escolha mais segura, e é a do `agregador`.
+
+## O documento OpenAPI
+
+Um documento OpenAPI descreve caminhos (`paths`), cada um com operações (um método HTTP), e cada operação com parâmetros, corpo e respostas por status. Os tipos reutilizáveis ficam em `components`. O arquivo mora junto do código que o implementa, em `internal/api/openapi.yaml`. O trecho abaixo mostra o cabeçalho, quatro operações e os componentes; as demais rotas (`/usuarios`, `/login`, `/inscricoes`) seguem o mesmo molde.
+
+```yaml
+# internal/api/openapi.yaml
+openapi: 3.0.3
+info:
+  title: agregador
+  version: 1.0.0
+  description: Agregador de feeds RSS. Todo erro segue o schema Erro.
+servers:
+  - url: /v1
+security: # padrão para todas as operações: uma OU outra credencial
+  - chaveAPI: []
+  - bearerJWT: []
+paths:
+  /healthz:
+    get:
+      operationId: verificarProntidao
+      security: [] # pública
+      responses:
+        "200":
+          description: Servidor no ar
+  /feeds:
+    get:
+      operationId: listarFeeds
+      security: []
+      responses:
+        "200":
+          description: Todos os feeds cadastrados
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Feed" }
+    post:
+      operationId: criarFeed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NovoFeed" }
+      responses:
+        "201":
+          description: Feed criado, com o dono já inscrito
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FeedCriado" }
+        "401": { $ref: "#/components/responses/NaoAutenticado" }
+        "409": { $ref: "#/components/responses/Conflito" }
+        "422": { $ref: "#/components/responses/EntradaInvalida" }
+  /inscricoes/{inscricaoID}:
+    delete:
+      operationId: excluirInscricao
+      parameters:
+        - name: inscricaoID
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Inscrição excluída
+        "401": { $ref: "#/components/responses/NaoAutenticado" }
+        "404": { $ref: "#/components/responses/NaoEncontrado" }
+  /posts:
+    get:
+      operationId: listarPosts
+      parameters:
+        - name: limite
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: Posts dos feeds seguidos, do mais recente ao mais antigo
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Post" }
+        "401": { $ref: "#/components/responses/NaoAutenticado" }
+components:
+  securitySchemes:
+    chaveAPI:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: "Valor no formato: ApiKey agr_..."
+    bearerJWT:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  responses:
+    NaoAutenticado:
+      description: Credenciais ausentes ou inválidas
+      content: { application/json: { schema: { $ref: "#/components/schemas/Erro" } } }
+    NaoEncontrado:
+      description: Recurso não encontrado ou de outro usuário
+      content: { application/json: { schema: { $ref: "#/components/schemas/Erro" } } }
+    Conflito:
+      description: O recurso já existe
+      content: { application/json: { schema: { $ref: "#/components/schemas/Erro" } } }
+    EntradaInvalida:
+      description: Valores inválidos; detalhes lista um problema por campo
+      content: { application/json: { schema: { $ref: "#/components/schemas/Erro" } } }
+  schemas:
+    Erro:
+      type: object
+      required: [erro]
+      properties:
+        erro: { type: string, example: entrada inválida }
+        detalhes: { type: array, items: { type: string } }
+    NovoFeed:
+      type: object
+      required: [nome, url]
+      additionalProperties: false
+      properties:
+        nome: { type: string, minLength: 1, maxLength: 200 }
+        url: { type: string, format: uri, example: "https://go.dev/blog/feed.atom" }
+    Feed:
+      type: object
+      required: [id, criado_em, atualizado_em, nome, url, usuario_id]
+      properties:
+        id: { type: string, format: uuid }
+        criado_em: { type: string, format: date-time }
+        atualizado_em: { type: string, format: date-time }
+        nome: { type: string }
+        url: { type: string, format: uri }
+        usuario_id: { type: string, format: uuid }
+        ultima_busca_em: { type: string, format: date-time, nullable: true }
+    Inscricao:
+      type: object
+      required: [id, criado_em, atualizado_em, usuario_id, feed_id]
+      properties:
+        id: { type: string, format: uuid }
+        criado_em: { type: string, format: date-time }
+        atualizado_em: { type: string, format: date-time }
+        usuario_id: { type: string, format: uuid }
+        feed_id: { type: string, format: uuid }
+    FeedCriado:
+      type: object
+      required: [feed, inscricao]
+      properties:
+        feed: { $ref: "#/components/schemas/Feed" }
+        inscricao: { $ref: "#/components/schemas/Inscricao" }
+    Post:
+      type: object
+      required: [id, criado_em, atualizado_em, titulo, publicado_em, url, feed_id]
+      properties:
+        id: { type: string, format: uuid }
+        criado_em: { type: string, format: date-time }
+        atualizado_em: { type: string, format: date-time }
+        titulo: { type: string }
+        descricao: { type: string, nullable: true }
+        publicado_em: { type: string, format: date-time }
+        url: { type: string, format: uri }
+        feed_id: { type: string, format: uuid }
+```
+
+Pontos que valem a leitura atenta:
+
+- **`security` na raiz com duas entradas** significa "uma ou outra": a lista é um OU, e cada objeto dentro dela é um E. Operações públicas sobrescrevem com `security: []`.
+- **`operationId`** vira o nome do método Go gerado. Trate-o como parte do contrato: renomear quebra o código de quem gera clientes.
+- **`$ref`** reaproveita schemas e respostas; o formato de erro `{"erro", "detalhes"}` do capítulo de erros aparece uma vez e é citado em todas as respostas de falha.
+- **`required` e `nullable`** são coisas diferentes: `descricao` pode faltar e pode ser `null`; `titulo` sempre vem.
+
+O documento usa OpenAPI 3.0.3. A versão 3.1 alinha os schemas com o JSON Schema e troca `nullable: true` por `type: [string, "null"]`, mas o suporte do `oapi-codegen` a ela ainda é parcial; confira as notas da versão antes de migrar. Antes de gerar código, valide o arquivo com um linter, por exemplo `npx @redocly/cli lint internal/api/openapi.yaml`.
+
+<Callout type="warning" title="O contrato precisa contar a verdade sobre os erros">
+Documentar só o caminho feliz é o erro mais comum em especificações. O cliente precisa saber que `POST /feeds` pode devolver 409 e 422, e com qual corpo. Cada `case` de `errors.Is` que você escreveu no capítulo de erros corresponde a uma resposta no YAML; se o handler devolve um status que a especificação não lista, um dos dois está errado.
+</Callout>
+
+## Gerando código com oapi-codegen
+
+O `oapi-codegen` lê a especificação e gera Go: os tipos dos schemas e uma interface `ServerInterface` com um método por operação, mais o código que registra as rotas no chi, extrai os parâmetros de caminho e de query, converte os tipos e chama o seu método. Desde o Go 1.24, ferramentas de geração entram no `go.mod` como dependências de ferramenta, com versão fixada e sem instalação global:
+
+```bash
+go get -tool github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@latest
+go get github.com/oapi-codegen/runtime  # usado pelo código gerado
+```
+
+```yaml
+# internal/api/oapi-codegen.yaml
+package: api
+output: openapi.gen.go
+generate:
+  models: true
+  chi-server: true
+output-options:
+  name-normalizer: ToCamelCaseWithInitialisms # id vira ID, url vira URL
+```
+
+```go
+// internal/api/gerar.go
+package api
+
+//go:generate go tool oapi-codegen -config oapi-codegen.yaml openapi.yaml
+```
+
+```bash
+go generate ./...
+```
+
+O arquivo `internal/api/openapi.gen.go` nasce com um cabeçalho "Code generated ... DO NOT EDIT", como o código do sqlc, e vai para o Git (quem clona o projeto compila sem precisar gerar). O que ele contém, resumido:
+
+```go
+// internal/api/openapi.gen.go (gerado, trecho)
+type Post struct {
+	AtualizadoEm time.Time          `json:"atualizado_em"`
+	CriadoEm     time.Time          `json:"criado_em"`
+	Descricao    *string            `json:"descricao"`
+	FeedID       openapi_types.UUID `json:"feed_id"`
+	ID           openapi_types.UUID `json:"id"`
+	PublicadoEm  time.Time          `json:"publicado_em"`
+	Titulo       string             `json:"titulo"`
+	URL          string             `json:"url"`
+}
+
+type ListarPostsParams struct {
+	Limite *int `form:"limite,omitempty" json:"limite,omitempty"`
+}
+
+type ServerInterface interface {
+	// (GET /feeds)
+	ListarFeeds(w http.ResponseWriter, r *http.Request)
+	// (POST /feeds)
+	CriarFeed(w http.ResponseWriter, r *http.Request)
+	// (DELETE /inscricoes/{inscricaoID})
+	ExcluirInscricao(w http.ResponseWriter, r *http.Request, inscricaoID openapi_types.UUID)
+	// (GET /posts)
+	ListarPosts(w http.ResponseWriter, r *http.Request, params ListarPostsParams)
+	// ... um método por operationId
+}
+```
+
+`openapi_types.UUID` é um apelido para o `uuid.UUID` do `google/uuid`, o mesmo tipo do sqlc, então não há conversão. Parâmetros opcionais viram ponteiros (`*int`), porque "ausente" e "zero" são diferentes; o `default: 20` da especificação documenta o comportamento, mas não é aplicado pelo código gerado: quem aplica é você.
+
+## Ligando os handlers ao contrato
+
+O `agregador` ainda está no layout plano, com os handlers como métodos de `apiConfig`. Um adaptador implementa a interface gerada, reaproveitando o `middlewareAuth` e o `handlerAutenticado` do Nível 1:
+
+```go
+// servidor_openapi.go
+package main
+
+import (
+	"net/http"
+
+	"github.com/google/uuid"
+
+	"github.com/seu-usuario/agregador/internal/api"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+type servidorAPI struct {
+	apiCfg *apiConfig
+}
+
+// Se o contrato ganhar uma operação, esta linha para de compilar até ela ser implementada.
+var _ api.ServerInterface = (*servidorAPI)(nil)
+
+func (s *servidorAPI) VerificarProntidao(w http.ResponseWriter, r *http.Request) {
+	handlerProntidao(w, r)
+}
+
+func (s *servidorAPI) CriarFeed(w http.ResponseWriter, r *http.Request) {
+	s.apiCfg.middlewareAuth(s.apiCfg.handlerCriarFeed)(w, r)
+}
+
+func (s *servidorAPI) ExcluirInscricao(w http.ResponseWriter, r *http.Request, inscricaoID uuid.UUID) {
+	// O handler continua lendo o ID com chi.URLParam; o código gerado já recusou UUIDs inválidos.
+	s.apiCfg.middlewareAuth(s.apiCfg.handlerExcluirInscricao)(w, r)
+}
+
+func (s *servidorAPI) ListarPosts(w http.ResponseWriter, r *http.Request, params api.ListarPostsParams) {
+	s.apiCfg.middlewareAuth(func(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+		limite := 20
+		if params.Limite != nil {
+			limite = *params.Limite
+		}
+		if limite < 1 || limite > 100 {
+			responderErro(w, http.StatusBadRequest, "limite deve estar entre 1 e 100")
+			return
+		}
+		posts, err := s.apiCfg.DB.PostsDoUsuario(r.Context(), database.PostsDoUsuarioParams{
+			UsuarioID: usuario.ID,
+			Limit:     int32(limite),
+		})
+		if err != nil {
+			responderErroInterno(w, r, err)
+			return
+		}
+		resposta := make([]api.Post, 0, len(posts))
+		for _, p := range posts {
+			resposta = append(resposta, postParaAPI(p))
+		}
+		responderJSON(w, http.StatusOK, resposta)
+	})(w, r)
+}
+
+func postParaAPI(p database.Post) api.Post {
+	var descricao *string
+	if p.Descricao.Valid {
+		descricao = &p.Descricao.String
+	}
+	return api.Post{
+		ID: p.ID, CriadoEm: p.CriadoEm, AtualizadoEm: p.AtualizadoEm,
+		Titulo: p.Titulo, Descricao: descricao, PublicadoEm: p.PublicadoEm,
+		URL: p.Url, FeedID: p.FeedID,
+	}
+}
+
+// ListarFeeds, CriarUsuario, ObterUsuario, Login, CriarInscricao e
+// ListarInscricoes seguem o mesmo padrão.
+```
+
+`ListarPosts` mostra o ganho completo: o parâmetro chega tipado, e a resposta usa o tipo gerado, cujas tags JSON vêm do contrato. As funções de conversão do `models.go` vão sendo trocadas por conversões para os tipos de `internal/api`, e o `make([]api.Post, 0, ...)` garante `[]` em vez de `null` quando não há posts, outra promessa do contrato (o schema diz array).
+
+A montagem das rotas troca os `v1Router.Get(...)` manuais pelo registro gerado:
+
+```go
+// main.go (trecho de rotas)
+roteador := chi.NewRouter()
+roteador.Use(middlewareLog(logger), middlewareHeadersSeguranca(producao), corsHandler, limiteGeral.middleware)
+
+api.HandlerWithOptions(&servidorAPI{apiCfg: apiCfg}, api.ChiServerOptions{
+	BaseURL:    "/v1",
+	BaseRouter: roteador,
+	ErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, err error) {
+		responderErro(w, http.StatusBadRequest, err.Error()) // parâmetro malformado
+	},
+})
+roteador.Get("/openapi.yaml", servirEspecificacao)
+roteador.Get("/docs", servirDocs)
+```
+
+O `ErrorHandlerFunc` é chamado quando o código gerado não consegue converter um parâmetro (um `inscricaoID` que não é UUID, um `limite=abc`) e mantém essas falhas no formato `{"erro": ...}`. O limite mais duro do login, que antes era um `With` na rota, passa a ser aplicado dentro do método `Login` do adaptador, embrulhando o handler com `limiteLogin.middleware`.
+
+<Callout type="tip" title="Validar a requisição contra o contrato">
+O código gerado converte tipos, mas não confere `minimum`, `maxLength` ou `additionalProperties`; por isso o `ListarPosts` ainda testa o intervalo do `limite`. O middleware `github.com/oapi-codegen/nethttp-middleware` (sobre a biblioteca `kin-openapi`) valida cada requisição contra a especificação antes do handler. Vale a pena quando o contrato tem muitas regras; o custo é processar o schema a cada requisição. Para garantias ainda mais fortes, a opção `strict-server` gera tipos de resposta por status (`ListarPosts200JSONResponse`), e o compilador passa a recusar uma resposta que o contrato não prevê.
+</Callout>
+
+## Servindo a especificação e a documentação
+
+A especificação é embutida no binário com `go:embed`, de modo que a versão servida é sempre a que foi compilada:
+
+```go
+// internal/api/especificacao.go
+package api
+
+import _ "embed"
+
+//go:embed openapi.yaml
+var Especificacao []byte
+```
+
+```go
+// docs.go
+package main
+
+import (
+	"net/http"
+
+	"github.com/seu-usuario/agregador/internal/api"
+)
+
+const paginaDocs = `<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><title>agregador: API</title></head>
+<body>
+<script id="api-reference" data-url="/openapi.yaml"></script>
+<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1"></script>
+</body>
+</html>`
+
+func servirEspecificacao(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/yaml")
+	w.Write(api.Especificacao) // erro de escrita = cliente desconectou; nada a fazer
+}
+
+func servirDocs(w http.ResponseWriter, r *http.Request) {
+	// Sobrescreve a CSP restritiva do middleware só nesta página.
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'none'; script-src https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://cdn.jsdelivr.net; "+
+			"connect-src 'self'; img-src 'self' data:; font-src https: data:")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write([]byte(paginaDocs)) // idem
+}
+```
+
+Abra `http://localhost:8080/docs`: o Scalar lê o YAML e mostra as rotas agrupadas, os schemas, exemplos de requisição em várias linguagens e um formulário para chamar a API com a sua chave. A Swagger UI é a alternativa clássica e funciona do mesmo jeito (uma página HTML que carrega um script e aponta para o YAML). Em produção, fixe a versão exata do script e considere servir `/docs` só fora do ambiente de produção ou atrás de autenticação.
+
+<Callout type="warning" title="A CSP do capítulo de segurança bloqueia a página de docs">
+O `middlewareHeadersSeguranca` define `default-src 'none'`, perfeito para JSON e fatal para uma página que carrega scripts: `/docs` abre em branco, e o motivo só aparece no console do navegador. A página precisa da própria política, mais permissiva e restrita à origem do script. Ajuste a lista olhando o console: cada recurso bloqueado aparece com a diretiva que faltou.
+</Callout>
+
+## O que esta versão ainda não faz
+
+O contrato agora governa a API, mas o projeto continua plano: handlers, adaptador, scraper, cliente anti-SSRF, validação e regras de negócio dividem o `package main`, e a regra "criar um feed inscreve o dono" mora dentro de um handler HTTP, onde nem o scraper nem um futuro servidor gRPC conseguem reaproveitá-la. O próximo capítulo reorganiza o projeto em `cmd/` e `internal/`, separa a camada HTTP do serviço de feeds e monta tudo por injeção de dependências no `main`.
+
+## Na entrevista
+
+**O que é OpenAPI?** É uma especificação, em YAML ou JSON, que descreve uma API HTTP: caminhos, operações, parâmetros, corpos, respostas e autenticação. Ferramentas usam o documento para gerar documentação, clientes, servidores, mocks e testes de contrato.
+
+**Spec-first ou code-first?** Spec-first escreve o contrato antes e gera código para cumpri-lo; facilita a revisão de mudanças e o trabalho em paralelo com o front-end. Code-first extrai o contrato do código; é mais rápido no começo, mas o contrato muda como efeito colateral de refatorações.
+
+**Como garantir que o servidor implementa o contrato?** Gerando a interface do servidor a partir da especificação e afirmando em tempo de compilação que o tipo a implementa, com `var _ api.ServerInterface = (*servidorAPI)(nil)`. Validação de requisições e testes de contrato completam a garantia em tempo de execução.
+
+**Qual a diferença entre um campo ausente de required e um campo nullable?** `required` diz se a chave precisa aparecer no JSON; `nullable` diz se o valor pode ser `null`. Um campo pode ser obrigatório e nulo, ou opcional e nunca nulo, e o código gerado reflete isso com ponteiros.
+
+**Por que o operationId importa?** Porque geradores usam o `operationId` como nome de método no servidor e nos clientes. Mudá-lo é uma mudança incompatível para quem gera código a partir da especificação, mesmo que a rota HTTP continue igual.
+
+## Pratique
+
+1. Complete o `openapi.yaml` com `/usuarios` (POST público e GET autenticado), `/login` e `/inscricoes` (POST e GET), rode o linter e o `go generate`, e implemente os métodos que faltam até o `var _ api.ServerInterface` compilar.
+2. Escreva um teste que sobe `roteador` num `httptest.Server`, chama `GET /v1/posts?limite=abc` e confere 400 com corpo `{"erro": ...}` vindo do `ErrorHandlerFunc`.
+3. Use o `openapi3filter.ValidateResponse` da `kin-openapi` num teste para conferir que a resposta real de `GET /v1/posts` obedece ao schema `Post`.
+4. Adicione um campo opcional `idioma` ao schema `Feed`, gere o código e use o `oasdiff` (`oasdiff breaking antes.yaml depois.yaml`) para confirmar que a mudança é compatível. Depois torne-o `required` e veja o que a ferramenta diz.
+5. Gere um cliente Go para a API com `oapi-codegen` (`generate: client: true`) num diretório separado e escreva um pequeno programa que lista os posts com a sua chave.
+
+<Quiz question="No OpenAPI, o que significa security com duas entradas, chaveAPI e bearerJWT, como itens separados da lista?" options={["O cliente precisa enviar as duas credenciais","O cliente pode enviar uma ou outra","A operação é pública","Só a primeira é considerada"]} answer={1} explanation="A lista de requisitos de segurança é um OU entre os itens. Dentro de um mesmo item, os esquemas listados são combinados com E." />
+
+<Quiz question="Para que serve var _ api.ServerInterface = (*servidorAPI)(nil)?" options={["Inicializa o servidor","Registra as rotas no chi","Evita alocação de memória","Faz a compilação falhar se servidorAPI não implementar todas as operações do contrato"]} answer={3} explanation="A atribuição a uma variável descartada obriga o compilador a verificar que o tipo satisfaz a interface gerada. Uma operação nova na especificação quebra o build até ser implementada." />
+
+<Quiz question="Por que um parâmetro de query opcional como limite vira *int no código gerado?" options={["Para distinguir parâmetro ausente de valor zero","Porque o Go não tem int opcional por outro meio e ponteiros são mais rápidos","Porque o chi exige ponteiros","Para aplicar o default automaticamente"]} answer={0} explanation="Com int simples, ausente e zero seriam iguais. O ponteiro nil indica ausência, e cabe ao handler aplicar o padrão documentado na especificação." />
+
+## Base no CodeForge
+
+- [Go: Segurança com senhas, JWT, rate limiting e OWASP](/learn/carreira-go/go-seguranca-jwt-senhas-owasp): os esquemas de autenticação e a CSP que a documentação precisa respeitar.
+- [Go: Arquitetura de projetos, camadas e injeção de dependências](/learn/carreira-go/go-arquitetura-projetos-injecao-dependencias): onde o pacote `internal/api` recebe os handlers.
+- [Interfaces](/learn/go/interfaces): a satisfação implícita que a verificação em tempo de compilação explora.
+- [API Gateway](/learn/system-design/api-gateway): onde contratos OpenAPI costumam ser aplicados na borda.
+- [Go: gRPC e Protocol Buffers](/learn/carreira-go/go-grpc-protocol-buffers): o mesmo raciocínio de contrato primeiro, com `.proto`.
+
+## Referências
+
+- [Especificação OpenAPI 3.0.3](https://spec.openapis.org/oas/v3.0.3)
+- [oapi-codegen](https://github.com/oapi-codegen/oapi-codegen)
+- [Pacote embed](https://pkg.go.dev/embed)
+- [Scalar API Reference](https://github.com/scalar/scalar)
+- [Go 1.24: dependências de ferramenta](https://go.dev/doc/modules/managing-dependencies#tools)

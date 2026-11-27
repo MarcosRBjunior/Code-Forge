@@ -1,0 +1,470 @@
+---
+title: "Mensageria com Go e Kafka: eventos e o padrão outbox"
+kind: lesson
+---
+
+Assim que um sistema tem mais de um serviço, aparece a pergunta: como o serviço B fica sabendo do que aconteceu no serviço A? A resposta ingênua é A chamar B por HTTP logo depois de gravar no banco. Ela acopla os dois no tempo (se B está fora, A falha ou perde o aviso) e esconde um problema mais sutil: gravar no banco e avisar alguém são duas escritas em dois sistemas diferentes, e não existe transação que cubra as duas. Qualquer queda entre uma e outra deixa o sistema inconsistente.
+
+Neste capítulo o `agregador` passa a publicar um evento no tópico `posts.criados` do Kafka para cada post novo, usando o padrão **outbox**: o evento é gravado na tabela `outbox_eventos`, na mesma transação do post, e um relay dentro do `cmd/scraper` o publica depois. Um serviço novo, `cmd/notificador`, consome o tópico num consumer group e cria uma notificação para cada inscrito do feed, de forma idempotente, com uma fila de mensagens mortas (DLQ) para o que não tem conserto.
+
+**Você vai aprender:**
+
+- Reconhecer o problema da escrita dupla e por que o outbox o resolve
+- Os conceitos do Kafka que importam no dia a dia: tópico, partição, chave, offset e consumer group
+- Gravar post e evento na mesma transação com sqlc e publicá-los com um relay usando franz-go
+- Consumir com commit manual de offsets e garantir idempotência no consumidor
+- Separar falha transitória de mensagem envenenada e usar uma DLQ
+
+## O problema da escrita dupla
+
+O `SalvarPosts` do capítulo anterior grava os posts. Suponha que, logo depois dele, o scraper publique um evento por post no Kafka. Os cenários de falha:
+
+- **Grava e não publica.** O processo recebe `SIGKILL` entre as duas linhas, ou o Kafka está fora do ar. O post existe, o evento nunca sai, ninguém é notificado.
+- **Publica e não grava.** Inverter a ordem só troca o problema: o evento sai, a transação falha, e o notificador avisa sobre um post que não existe.
+- **Publicar dentro da transação** não ajuda: o Kafka não participa da transação do PostgreSQL. Se o commit falha depois da publicação, o evento já saiu.
+
+## O padrão outbox
+
+A saída é transformar duas escritas em uma. Em vez de publicar no Kafka, o código grava o evento numa tabela do próprio banco, na **mesma transação** do post. Ou os dois ficam gravados, ou nenhum. Um processo separado, o relay, lê os eventos pendentes da tabela, publica no Kafka e marca como publicados.
+
+O relay pode falhar entre publicar e marcar, e então publica o mesmo evento de novo na próxima volta. O outbox troca "pode perder" por "pode duplicar", e duplicatas se resolvem com idempotência no consumidor. Essa é a garantia que quase todo sistema de mensageria real oferece: **entrega pelo menos uma vez** (at-least-once).
+
+```sql
+-- sql/schema/008_outbox_eventos.sql
+-- +goose Up
+CREATE TABLE outbox_eventos (
+    id UUID PRIMARY KEY,
+    criado_em TIMESTAMP NOT NULL DEFAULT NOW(),
+    topico TEXT NOT NULL,
+    chave TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    publicado_em TIMESTAMP
+);
+CREATE INDEX outbox_eventos_pendentes ON outbox_eventos (criado_em)
+    WHERE publicado_em IS NULL;
+-- +goose Down
+DROP TABLE outbox_eventos;
+```
+
+O número é 008 porque a 007 veio do capítulo de segurança; use o próximo número livre do seu projeto. O índice parcial cobre só as linhas pendentes, que são poucas, e continua pequeno mesmo com milhões de eventos já publicados.
+
+```sql
+-- sql/queries/outbox.sql
+-- name: CriarEventoOutbox :exec
+INSERT INTO outbox_eventos (id, topico, chave, payload)
+VALUES ($1, $2, $3, $4);
+
+-- name: ProximosEventosOutbox :many
+SELECT * FROM outbox_eventos
+WHERE publicado_em IS NULL
+ORDER BY criado_em
+LIMIT $1
+FOR UPDATE SKIP LOCKED;
+
+-- name: MarcarEventoPublicado :exec
+UPDATE outbox_eventos SET publicado_em = NOW() WHERE id = $1;
+```
+
+`FOR UPDATE SKIP LOCKED` trava as linhas lidas até o fim da transação e faz outra instância do relay pular essas linhas em vez de esperar. Com duas réplicas, cada uma pega um lote diferente, sem coordenação extra. O sqlc gera `json.RawMessage` para a coluna `JSONB`.
+
+## O evento
+
+O formato do evento é um contrato entre serviços, tanto quanto o `.proto` do capítulo de gRPC. Ele mora num pacote próprio, que produtor e consumidor importam:
+
+```go
+// internal/eventos/eventos.go
+package eventos
+
+// imports: time e github.com/google/uuid
+
+const (
+	TopicoPostsCriados    = "posts.criados"
+	TopicoPostsCriadosDLQ = "posts.criados.dlq"
+)
+
+// PostCriado é publicado quando o scraper grava um post novo.
+// Evolua só de forma compatível: acrescente campos, nunca renomeie nem remova.
+type PostCriado struct {
+	EventoID    uuid.UUID `json:"evento_id"`
+	Versao      int       `json:"versao"`
+	PostID      uuid.UUID `json:"post_id"`
+	FeedID      uuid.UUID `json:"feed_id"`
+	Titulo      string    `json:"titulo"`
+	URL         string    `json:"url"`
+	PublicadoEm time.Time `json:"publicado_em"`
+}
+```
+
+O evento carrega o essencial do post, não só o ID. Assim um consumidor que só precisa do título não tem de consultar o banco do produtor, o que reduz o acoplamento.
+
+## Post e evento na mesma transação
+
+O `ArmazemPG` do capítulo anterior ganha o `*sql.DB` para abrir transações. Com o sqlc, `database.New(tx)` devolve as mesmas queries operando dentro da transação:
+
+```go
+// internal/scraper/armazem.go
+type ArmazemPG struct {
+	database.Querier
+	db *sql.DB
+}
+
+func NovoArmazemPG(db *sql.DB) ArmazemPG {
+	return ArmazemPG{Querier: database.New(db), db: db}
+}
+
+func (a ArmazemPG) SalvarPosts(ctx context.Context, posts []database.CriarPostParams) (int, error) {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck // depois do Commit devolve sql.ErrTxDone, o esperado
+
+	q := database.New(tx)
+	novos := 0
+	for _, p := range posts {
+		post, err := q.CriarPost(ctx, p)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // ON CONFLICT DO NOTHING: o post já existia
+		}
+		if err != nil {
+			return 0, err
+		}
+		ev := eventos.PostCriado{
+			EventoID: uuid.New(), Versao: 1, PostID: post.ID, FeedID: post.FeedID,
+			Titulo: post.Titulo, URL: post.Url, PublicadoEm: post.PublicadoEm,
+		}
+		payload, err := json.Marshal(ev)
+		if err != nil {
+			return 0, err
+		}
+		err = q.CriarEventoOutbox(ctx, database.CriarEventoOutboxParams{
+			ID: ev.EventoID, Topico: eventos.TopicoPostsCriados, Chave: post.FeedID.String(), Payload: payload,
+		})
+		if err != nil {
+			return 0, err
+		}
+		novos++
+	}
+	return novos, tx.Commit()
+}
+```
+
+<Callout type="warning" title="Uma violação de unicidade aborta a transação inteira">
+No Nível 1, post duplicado era detectado pelo erro `23505` e ignorado. Dentro de uma transação isso não funciona: no PostgreSQL, qualquer erro deixa a transação em estado abortado, e todo comando seguinte falha com `current transaction is aborted` até o rollback. Por isso a query `CriarPost` passa a terminar em `ON CONFLICT (url) DO NOTHING RETURNING *`. Sem conflito, ela devolve o post; com conflito, não devolve linha, o sqlc converte isso em `sql.ErrNoRows`, e a transação segue saudável.
+</Callout>
+
+## Kafka no essencial
+
+O Kafka é um log distribuído: mensagens são anexadas ao fim e lidas em ordem, e ficam lá pelo período de retenção, lidas ou não. Os conceitos que você usa no código:
+
+- **Tópico**: um nome lógico, como `posts.criados`. É dividido em **partições**, e cada partição é um log ordenado independente.
+- **Chave**: decide a partição (hash da chave). Mensagens com a mesma chave vão sempre para a mesma partição e, portanto, mantêm a ordem entre si. Usamos o `feed_id`: os posts de um feed chegam em ordem.
+- **Offset**: a posição de uma mensagem na partição. O consumidor guarda até onde leu fazendo **commit** do offset.
+- **Consumer group**: consumidores com o mesmo nome de grupo dividem as partições entre si; cada partição é lida por um membro só. Com três partições, até três réplicas do notificador trabalham em paralelo; uma quarta fica ociosa. Grupos diferentes recebem, cada um, todas as mensagens.
+
+Para desenvolver, um broker único em modo KRaft (sem ZooKeeper) entra no `compose.yaml`:
+
+```yaml
+# compose.yaml (acréscimos)
+  kafka:
+    image: apache/kafka:4.0.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+```
+
+```bash
+for t in posts.criados posts.criados.dlq; do
+  docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \n    --create --if-not-exists --topic $t --partitions 3 --replication-factor 1
+done
+```
+
+Crie os tópicos explicitamente, com o número de partições escolhido, em vez de confiar na criação automática. Aumentar partições depois muda o mapeamento de chaves para partições e quebra a ordem por chave durante a transição. API, scraper e notificador recebem `KAFKA_BROKERS: kafka:9092`, lida pelo `internal/config` como lista separada por vírgulas.
+
+## O relay
+
+```go
+// internal/outbox/relay.go
+package outbox
+
+// imports: context, database/sql, fmt, log/slog, time, kgo e internal/database
+
+type Relay struct {
+	db    *sql.DB
+	kafka *kgo.Client
+	lote  int32
+	log   *slog.Logger
+}
+
+func NovoRelay(db *sql.DB, kafka *kgo.Client, log *slog.Logger) *Relay {
+	return &Relay{db: db, kafka: kafka, lote: 100, log: log}
+}
+
+func (r *Relay) Executar(ctx context.Context, intervalo time.Duration) {
+	ticker := time.NewTicker(intervalo)
+	defer ticker.Stop()
+	for {
+		n, err := r.publicarLote(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			r.log.Error("relay do outbox falhou", "erro", err)
+		case err == nil && n == int(r.lote):
+			continue // lote cheio: há mais pendentes, publica sem esperar o tick
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *Relay) publicarLote(ctx context.Context) (int, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck // depois do Commit devolve sql.ErrTxDone, o esperado
+
+	q := database.New(tx)
+	pendentes, err := q.ProximosEventosOutbox(ctx, r.lote)
+	if err != nil || len(pendentes) == 0 {
+		return 0, err
+	}
+	registros := make([]*kgo.Record, 0, len(pendentes))
+	for _, ev := range pendentes {
+		registros = append(registros, &kgo.Record{
+			Topic:   ev.Topico,
+			Key:     []byte(ev.Chave),
+			Value:   ev.Payload,
+			Headers: []kgo.RecordHeader{{Key: "evento_id", Value: []byte(ev.ID.String())}},
+		})
+	}
+	if err := r.kafka.ProduceSync(ctx, registros...).FirstErr(); err != nil {
+		return 0, fmt.Errorf("publicando no kafka: %w", err)
+	}
+	for _, ev := range pendentes {
+		if err := q.MarcarEventoPublicado(ctx, ev.ID); err != nil {
+			return 0, err
+		}
+	}
+	return len(pendentes), tx.Commit()
+}
+```
+
+`ProduceSync` envia todos os registros e espera a confirmação de cada um; `FirstErr` devolve o primeiro erro. O cliente do franz-go já vem com o produtor idempotente ligado e exige confirmação de todas as réplicas em sincronia (`acks=all`), então um registro confirmado não se perde se o líder da partição cair logo depois. Os headers são o lugar de metadados que não são o evento em si; no capítulo de observabilidade, o contexto de trace do OpenTelemetry vai viajar por eles. Com polling de um segundo, um evento leva até um segundo para sair; para menos, o produtor pode fazer `NOTIFY` na transação e o relay esperar com `LISTEN`, e em sistemas maiores ferramentas de CDC como o Debezium leem o log de replicação e dispensam o relay escrito à mão.
+
+O relay roda dentro do `cmd/scraper`, ao lado do scraper:
+
+```go
+// cmd/scraper/main.go (trecho)
+kafka, err := kgo.NewClient(kgo.SeedBrokers(cfg.KafkaBrokers...))
+if err != nil {
+	logger.Error("cliente kafka", "erro", err)
+	os.Exit(1)
+}
+defer kafka.Close()
+
+s := scraper.Novo(scraper.NovoArmazemPG(db), clienteHTTP, cfg.Concorrencia, 2, logger)
+relay := outbox.NovoRelay(db, kafka, logger)
+
+var wg sync.WaitGroup
+wg.Go(func() { s.Executar(ctx, cfg.IntervaloScraper) })
+wg.Go(func() { relay.Executar(ctx, time.Second) })
+wg.Wait() // os dois param quando o signal.NotifyContext cancela ctx
+```
+
+## O notificador
+
+O notificador é um serviço novo, com binário próprio, que pode escalar e cair sem afetar a API ou o scraper. Ele grava em `notificacoes`; o envio de fato, para um serviço externo, é o assunto do próximo capítulo.
+
+```sql
+-- sql/schema/009_notificacoes.sql
+-- +goose Up
+CREATE TABLE notificacoes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    criado_em TIMESTAMP NOT NULL DEFAULT NOW(),
+    usuario_id UUID NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+    post_id UUID NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    enviada_em TIMESTAMP,
+    tentativas INT NOT NULL DEFAULT 0,
+    UNIQUE (usuario_id, post_id)
+);
+-- +goose Down
+DROP TABLE notificacoes;
+```
+
+```sql
+-- sql/queries/notificacoes.sql
+-- name: CriarNotificacoesDoPost :execrows
+INSERT INTO notificacoes (usuario_id, post_id)
+SELECT i.usuario_id, p.id
+FROM posts p
+JOIN inscricoes i ON i.feed_id = p.feed_id
+WHERE p.id = $1
+ON CONFLICT (usuario_id, post_id) DO NOTHING;
+```
+
+Essa query é a idempotência do consumidor. Processar o mesmo evento duas vezes (porque o relay republicou, ou porque o notificador caiu antes do commit do offset) tenta inserir as mesmas linhas, e o `UNIQUE (usuario_id, post_id)` com `ON CONFLICT DO NOTHING` transforma a segunda vez num no-op. Quando o efeito não tem uma chave natural assim, o padrão geral é uma tabela `eventos_processados (evento_id PRIMARY KEY)` gravada na mesma transação do efeito: se o insert do `evento_id` conflitar, o evento já foi tratado.
+
+Neste projeto o notificador lê o mesmo banco que o scraper escreve, uma simplificação didática. Em microsserviços de verdade, cada serviço tem o próprio banco, e o evento carregaria tudo o que o notificador precisa, ou ele manteria uma cópia local das inscrições alimentada por outros eventos.
+
+```go
+// internal/notificador/consumidor.go
+package notificador
+
+// imports: context, encoding/json, fmt, log/slog, slices, time, kgo,
+// internal/database e internal/eventos
+
+type Consumidor struct {
+	kafka *kgo.Client
+	q     database.Querier
+	log   *slog.Logger
+}
+
+func NovoConsumidor(kafka *kgo.Client, q database.Querier, log *slog.Logger) *Consumidor {
+	return &Consumidor{kafka: kafka, q: q, log: log}
+}
+
+func (c *Consumidor) Executar(ctx context.Context) error {
+	for {
+		fetches := c.kafka.PollFetches(ctx)
+		if fetches.IsClientClosed() || ctx.Err() != nil {
+			c.kafka.AllowRebalance()
+			return nil
+		}
+		fetches.EachError(func(topico string, particao int32, err error) {
+			c.log.Error("erro de fetch", "topico", topico, "particao", particao, "erro", err)
+		})
+
+		var err error
+		fetches.EachRecord(func(r *kgo.Record) {
+			if err == nil {
+				err = c.tratar(ctx, r)
+			}
+		})
+		if err == nil {
+			err = c.kafka.CommitUncommittedOffsets(ctx)
+		}
+		c.kafka.AllowRebalance()
+		if err != nil && ctx.Err() == nil {
+			return err // sem commit: ao reiniciar, o lote é relido, e a idempotência absorve
+		}
+	}
+}
+
+func (c *Consumidor) tratar(ctx context.Context, r *kgo.Record) error {
+	var ev eventos.PostCriado
+	if err := json.Unmarshal(r.Value, &ev); err != nil {
+		return c.paraDLQ(ctx, r, fmt.Errorf("evento ilegível: %w", err))
+	}
+	if ev.Versao != 1 {
+		return c.paraDLQ(ctx, r, fmt.Errorf("versão %d desconhecida", ev.Versao))
+	}
+	espera := 500 * time.Millisecond
+	for {
+		n, err := c.q.CriarNotificacoesDoPost(ctx, ev.PostID)
+		if err == nil {
+			c.log.Info("notificações criadas", "post_id", ev.PostID, "novas", n)
+			return nil
+		}
+		c.log.Warn("falha transitória, tentando de novo", "erro", err, "espera", espera)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(espera):
+		}
+		espera = min(espera*2, 30*time.Second)
+	}
+}
+
+func (c *Consumidor) paraDLQ(ctx context.Context, r *kgo.Record, causa error) error {
+	c.log.Error("mensagem para a DLQ", "particao", r.Partition, "offset", r.Offset, "erro", causa)
+	return c.kafka.ProduceSync(ctx, &kgo.Record{
+		Topic:   eventos.TopicoPostsCriadosDLQ,
+		Key:     r.Key,
+		Value:   r.Value,
+		Headers: append(slices.Clone(r.Headers), kgo.RecordHeader{Key: "erro", Value: []byte(causa.Error())}),
+	}).FirstErr()
+}
+```
+
+```go
+// cmd/notificador/main.go (trecho)
+kafka, err := kgo.NewClient(
+	kgo.SeedBrokers(cfg.KafkaBrokers...),
+	kgo.ConsumerGroup("notificador"),
+	kgo.ConsumeTopics(eventos.TopicoPostsCriados),
+	kgo.DisableAutoCommit(),
+	kgo.BlockRebalanceOnPoll(),
+)
+if err != nil {
+	logger.Error("cliente kafka", "erro", err)
+	os.Exit(1)
+}
+defer kafka.Close()
+
+if err := notificador.NovoConsumidor(kafka, database.New(db), logger).Executar(ctx); err != nil {
+	logger.Error("notificador parou", "erro", err)
+	os.Exit(1) // o orquestrador reinicia; o lote sem commit é relido
+}
+```
+
+Três decisões merecem atenção. **Commit manual depois do processamento**: com `DisableAutoCommit`, o offset só avança depois que todas as mensagens do lote foram tratadas. Com o autocommit padrão, o offset pode ser confirmado antes de o processamento terminar, e uma queda nesse intervalo perde mensagens. **`BlockRebalanceOnPoll` com `AllowRebalance`**: impede que um rebalanceamento tire a partição do consumidor no meio do lote, entre o processamento e o commit. **Falha transitória e mensagem envenenada são tratadas de jeitos opostos**: banco fora do ar afeta todas as mensagens, então o consumidor espera e tenta de novo, sem avançar; já um JSON ilegível nunca vai dar certo, e insistir travaria a partição para sempre, então ele vai para a DLQ e o consumo segue.
+
+<Callout type="warning" title="DLQ não é lixeira">
+Mandar para a DLQ toda mensagem que falhou, inclusive por banco fora do ar, esvazia o tópico principal para a DLQ em minutos durante uma queda, e reprocessar depois vira um projeto. Reserve a DLQ para mensagens que nunca vão dar certo como estão, monitore o tamanho dela com alerta, e tenha um jeito de reenviar o que foi corrigido (um pequeno comando que lê a DLQ e publica de volta no tópico original).
+</Callout>
+
+## O que esta versão ainda não faz
+
+As notificações são criadas, mas ficam em `notificacoes` com `enviada_em` nulo: ninguém as entrega. O próximo capítulo faz o notificador chamar um serviço externo de e-mail ou webhook, e aí entram os problemas de quem depende de outra rede: timeouts, retries com backoff e jitter, circuit breaker, bulkhead e chave de idempotência para que um retry não envie o mesmo e-mail duas vezes.
+
+## Na entrevista
+
+**O que é o problema da escrita dupla?** É precisar atualizar dois sistemas, como o banco e um broker de mensagens, sem uma transação que cubra os dois. Uma falha entre as escritas deixa os sistemas inconsistentes: dado gravado sem evento, ou evento sem dado.
+
+**Como o padrão outbox resolve isso?** Gravando o evento numa tabela do mesmo banco, na mesma transação do dado. Um relay publica os eventos pendentes depois. A garantia passa a ser entrega pelo menos uma vez, e duplicatas são resolvidas por consumidores idempotentes.
+
+**Como o Kafka garante ordem?** Só dentro de uma partição. Mensagens com a mesma chave vão para a mesma partição e são lidas em ordem. Não há ordem global entre partições, então a chave deve agrupar o que precisa de ordem, como todos os eventos de um mesmo feed.
+
+**Quando fazer commit do offset?** Depois de processar a mensagem, não antes. Commit antes do processamento dá no máximo uma vez (pode perder); depois dá pelo menos uma vez (pode duplicar). Exatamente uma vez, na prática, é pelo menos uma vez com processamento idempotente.
+
+**Para que serve uma dead letter queue?** Para tirar do caminho mensagens que nunca serão processadas com sucesso, como payloads inválidos, sem travar a partição. Ela precisa de monitoramento e de um caminho de reprocessamento; falhas transitórias não devem ir para ela.
+
+## Pratique
+
+1. Crie as migrações 008 e 009, as queries, o pacote `internal/eventos` e mude o `CriarPost` para `ON CONFLICT (url) DO NOTHING RETURNING *`. Rode o scraper e confira que cada post novo gera uma linha em `outbox_eventos`.
+2. Suba o Kafka no Compose, rode o relay e acompanhe o tópico com `kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic posts.criados --from-beginning --property print.key=true`.
+3. Rode duas réplicas do notificador (`docker compose up --scale notificador=2`) e veja nos logs as partições divididas entre elas. Derrube uma e veja a outra assumir.
+4. Prove a idempotência: zere `publicado_em` de alguns eventos para forçar a republicação e confirme que o número de linhas em `notificacoes` não muda.
+5. Publique à mão uma mensagem inválida em `posts.criados` e verifique que ela chega à DLQ com o header `erro`. Escreva a query `LimparOutboxPublicado` que apaga eventos publicados há mais de 7 dias e chame-a do relay uma vez por hora.
+
+<Quiz question="Por que o relay pode publicar o mesmo evento duas vezes?" options={["Porque o Kafka duplica mensagens ao replicar","Porque ele pode cair depois de publicar e antes de marcar o evento como publicado","Porque o FOR UPDATE SKIP LOCKED não trava as linhas","Porque o produtor idempotente está desligado por padrão"]} answer={1} explanation="Publicar no Kafka e marcar no banco não são atômicos. Uma queda entre os dois faz o evento continuar pendente e ser publicado de novo, daí a necessidade de consumidores idempotentes." />
+
+<Quiz question="O tópico posts.criados tem 3 partições e você sobe 5 réplicas do notificador no mesmo consumer group. Quantas consomem mensagens?" options={["5","3","1","Depende da chave das mensagens"]} answer={1} explanation="Cada partição é atribuída a um único membro do grupo. Com 3 partições, no máximo 3 consumidores trabalham; os outros 2 ficam de reserva para assumir em caso de falha." />
+
+<Quiz question="O banco do notificador ficou fora do ar por 5 minutos. O que o consumidor deve fazer com as mensagens desse período?" options={["Enviá-las para a DLQ","Descartá-las e fazer commit","Esperar e tentar de novo sem fazer commit do offset","Republicá-las no fim do tópico"]} answer={2} explanation="A falha é transitória e afeta todas as mensagens. Esperar com backoff, sem avançar o offset, garante que nada se perde. A DLQ é para mensagens que nunca vão dar certo." />
+
+## Base no CodeForge
+
+- [Arquitetura orientada a eventos](/learn/system-design/event-driven): produtores, consumidores e o desacoplamento no tempo.
+- [Dead letter queues](/learn/system-design/dead-letter-queues): quando e como desviar mensagens envenenadas.
+- [Transações e ACID](/learn/sql/transacoes-e-acid): a atomicidade que o outbox aproveita.
+- [Locks no banco](/learn/sql/locks-no-banco): o que `FOR UPDATE SKIP LOCKED` faz por baixo.
+- [Go: Padrões de concorrência com worker pools, pipelines e errgroup](/learn/carreira-go/go-padroes-concorrencia-worker-pools-pipelines): o `SalvarPosts` que aqui ganha a transação.
+
+## Referências
+
+- [franz-go: pacote kgo](https://pkg.go.dev/github.com/twmb/franz-go/pkg/kgo)
+- [Documentação do Apache Kafka](https://kafka.apache.org/documentation/)
+- [Imagem Docker oficial do Apache Kafka](https://hub.docker.com/r/apache/kafka)
+- [PostgreSQL: SELECT com FOR UPDATE e SKIP LOCKED](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
+- [microservices.io: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html)

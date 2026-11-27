@@ -1,0 +1,311 @@
+---
+title: "Go: Arrays e slices"
+kind: lesson
+---
+
+Listas são a estrutura de dados que um back-end mais manipula: os posts de um feed, as linhas de uma consulta, os itens de uma página de resposta. Em Go, quase toda lista é um **slice**, e ele é simples de usar e fácil de usar errado: um `append` pode alterar dados que você não tocou, uma página devolvida a quem chamou pode ser sobrescrita pela página seguinte, e uma lista vazia pode virar `null` no JSON. Todos esses problemas somem quando você entende o que existe por baixo.
+
+No `agregador`, o capítulo anterior já percorria e filtrava `[]Post`. Agora ele aprende a ordenar os posts do mais recente para o mais antigo, a paginar a listagem com fatiamento, a juntar posts de vários feeds com uma função variádica e a dividir a listagem em páginas com um slice de slices. No caminho, você vai provocar de propósito o bug do `append` que reusa o array subjacente, para reconhecê-lo quando ele aparecer sem aviso.
+
+**Você vai aprender:**
+
+- A diferença entre array (tamanho fixo, valor) e slice (visão sobre um array)
+- Como `len`, `cap`, `make` e o fatiamento `s[a:b]` e `s[a:b:c]` funcionam
+- O que o `append` faz quando a capacidade acaba, e por que reatribuir sempre na mesma variável
+- Funções variádicas, o operador `...` e o pacote `slices` (`SortFunc`, `Contains`, `Concat`)
+- Slices de slices e a diferença entre slice nil e slice vazio
+
+## Arrays: tamanho faz parte do tipo
+
+Um array em Go tem tamanho fixo, e esse tamanho faz parte do tipo: `[3]string` e `[4]string` são tipos diferentes. Sem inicialização, cada posição recebe o valor zero do tipo.
+
+```go
+// exemplos/arrays.go
+var tentativas [3]int                                  // [0 0 0]
+mensagens := [3]string{"falhou", "falhou de novo", "desistindo"}
+primos := [...]int{2, 3, 5, 7, 11}                     // o compilador conta: [5]int
+
+fmt.Println(len(mensagens), mensagens[0])               // 3 falhou
+```
+
+A característica que mais surpreende quem vem de outras linguagens: **array é valor**. Atribuir ou passar um array para uma função copia todos os elementos.
+
+```go
+// exemplos/arrays.go
+a := [3]string{"go", "rust", "zig"}
+b := a        // cópia completa
+b[0] = "java"
+fmt.Println(a[0], b[0]) // go java
+```
+
+Arrays aparecem pouco em código de aplicação. Você vai encontrá-los quando o tamanho é intrínseco ao dado (um hash SHA-256 é `[32]byte`, um UUID é `[16]byte`) e como chave de map, já que arrays são comparáveis com `==`. Para todo o resto, use slices.
+
+## Slices: uma janela sobre um array
+
+Um slice é uma estrutura pequena com três campos: um **ponteiro** para um elemento de um array, um **tamanho** (`len`, quantos elementos o slice enxerga) e uma **capacidade** (`cap`, quantos elementos existem no array a partir daquele ponto). O tipo não inclui tamanho: `[]Post`.
+
+O fatiamento `s[inicio:fim]` cria um slice novo sobre o mesmo array, do índice `inicio` (incluído) até `fim` (excluído). Os dois limites são opcionais: `s[:2]` vai do começo até antes do 2, `s[2:]` vai do 2 até o fim, `s[:]` pega tudo.
+
+```go
+// exemplos/slices.go
+feeds := [5]string{"go.dev", "blog.rust", "zig.news", "dev.to", "lobste.rs"}
+
+meio := feeds[1:4]
+fmt.Println(meio, len(meio), cap(meio)) // [blog.rust zig.news dev.to] 3 4
+
+meio[0] = "RUST"
+fmt.Println(feeds[1]) // RUST: o slice não copia, ele enxerga o array
+```
+
+Os elementos ficam lado a lado na memória (memória contígua). Por isso percorrer um slice é rápido: o processador lê blocos vizinhos de uma vez e aproveita o cache. O preço é que não dá para "esticar" um bloco que já tem outra coisa logo depois dele, e é daí que vem o comportamento do `append`.
+
+Na prática, você cria slices sem declarar o array, que o Go aloca por você:
+
+```go
+// exemplos/slices.go
+titulos := []string{"Go 1.25", "Slices por dentro"} // literal: len 2, cap 2
+ids := make([]int, 5)                               // len 5, cap 5: [0 0 0 0 0]
+buffer := make([]Post, 0, 100)                      // len 0, cap 100: vazio, com espaço reservado
+var posts []Post                                    // nil: len 0, cap 0
+```
+
+`len` e `cap` funcionam em slice nil e devolvem zero, sem panic. Acessar um índice fora de `0..len-1`, por outro lado, derruba o programa com `panic: runtime error: index out of range [5] with length 5`. A causa costuma ser um erro de "um a mais": um slice de tamanho 5 tem índices de 0 a 4.
+
+## Passar slice para função
+
+Passar um slice copia só o cabeçalho (ponteiro, tamanho, capacidade), não os elementos. A função recebida enxerga o mesmo array, então **alterações em elementos são visíveis para quem chamou**:
+
+```go
+// posts.go
+// normalizarTitulos tira espaços sobrando dos títulos, alterando o slice recebido.
+func normalizarTitulos(posts []Post) {
+	for i := range posts {
+		posts[i].Titulo = strings.TrimSpace(posts[i].Titulo)
+	}
+}
+```
+
+Isso é diferente de `int`, `string` ou de uma struct, que são copiados. Por outro lado, se a função fizer `append` e o tamanho mudar, quem chamou continua com o cabeçalho antigo e não vê o novo elemento. Por isso funções que aumentam um slice devolvem o slice novo, como o próprio `append`.
+
+## append e o crescimento
+
+`append(s, x)` adiciona `x` ao fim e devolve o slice resultante. Se ainda há capacidade, ele escreve no próximo espaço do **mesmo** array. Se não há, aloca um array maior (o dobro, para slices pequenos), copia tudo para lá e devolve um slice apontando para o array novo.
+
+```go
+// exemplos/crescimento.go
+var s []int
+for i := range 6 {
+	s = append(s, i)
+	fmt.Println(len(s), cap(s))
+}
+// algo como: 1 1 / 2 2 / 3 4 / 4 4 / 5 8 / 6 8
+```
+
+A cópia tem custo, mas ele se dilui: como a capacidade dobra, cada elemento é copiado poucas vezes em média (o `append` é O(1) amortizado). Quando você sabe o tamanho final, reserve a capacidade com `make` e evite as realocações:
+
+```go
+// posts.go
+func titulos(posts []Post) []string {
+	resultado := make([]string, 0, len(posts)) // len 0, cap exata
+	for _, p := range posts {
+		resultado = append(resultado, p.Titulo)
+	}
+	return resultado
+}
+```
+
+<Callout type="warning" title="make com tamanho e depois append">
+`make([]string, len(posts))` cria um slice **cheio** de strings vazias. Se em seguida você fizer `append`, os títulos entram depois delas e o resultado tem o dobro do tamanho, com a primeira metade vazia. Escolha um dos dois estilos: `make(T, 0, n)` com `append`, ou `make(T, n)` com atribuição por índice (`resultado[i] = p.Titulo`).
+</Callout>
+
+## A armadilha: append que reusa o array
+
+Como o `append` escreve no array existente quando há capacidade, dois `append` feitos a partir do **mesmo** slice base podem escrever no **mesmo** lugar. Veja com capacidade sobrando:
+
+```go
+// exemplos/armadilha.go
+base := make([]string, 3, 8) // len 3, cap 8: há espaço para mais 5
+
+comA := append(base, "destaque A") // escreve na posição 3 do array de base
+comB := append(base, "destaque B") // escreve na MESMA posição 3
+
+fmt.Println(comA[3]) // destaque B  (!)
+fmt.Println(comB[3]) // destaque B
+```
+
+`comA` nunca foi tocado depois de criado, e mesmo assim mudou: `comA` e `comB` são janelas sobre o mesmo array. Agora o mesmo código com capacidade justa:
+
+```go
+// exemplos/armadilha.go
+base := make([]string, 3) // len 3, cap 3: sem espaço
+
+comA := append(base, "destaque A") // realoca: array novo só de comA
+comB := append(base, "destaque B") // realoca outro array, só de comB
+
+fmt.Println(comA[3], comB[3]) // destaque A destaque B
+```
+
+O código é idêntico e o resultado depende de um detalhe invisível na linha do `append`: a capacidade do slice base. Por isso o bug passa nos testes com dados pequenos e aparece em produção. A regra que elimina o problema: **atribua o resultado do `append` à mesma variável que você passou**, `s = append(s, x)`. Criar um slice novo a partir de outro com `append` só é seguro se você garantir que o base não tem capacidade sobrando.
+
+O caso real no `agregador` é a paginação. Uma página é um fatiamento da lista completa e herda a capacidade que sobra no array:
+
+```go
+// posts.go
+// paginar devolve a página pedida (a partir de 1) com até tamanho posts.
+func paginar(posts []Post, pagina, tamanho int) []Post {
+	if pagina < 1 || tamanho < 1 {
+		return nil
+	}
+	inicio := (pagina - 1) * tamanho
+	if inicio >= len(posts) {
+		return nil
+	}
+	fim := min(inicio+tamanho, len(posts))
+	return posts[inicio:fim:fim] // fatiamento completo: cap limitada a fim
+}
+```
+
+Se a função devolvesse `posts[inicio:fim]`, quem chamou e fizesse `append(pagina1, anuncio)` escreveria por cima do primeiro post da página 2 na lista original. O **fatiamento completo** `s[inicio:fim:max]` define a capacidade do slice resultante como `max - inicio`; com `max == fim`, a capacidade é igual ao tamanho, e qualquer `append` de quem chamou força uma realocação em vez de invadir dados alheios. A outra saída é devolver uma cópia com `slices.Clone(posts[inicio:fim])`, que custa uma alocação mas isola totalmente.
+
+<Callout type="warning" title="Sempre s = append(s, x)">
+`a := append(b, x)` com `b` ainda em uso é o padrão que causa o bug do array compartilhado. Ele só se manifesta quando `cap(b) > len(b)`, por isso depende dos dados e é difícil de reproduzir. Ao devolver um subslice de dados internos, limite a capacidade com `s[a:b:b]` ou devolva `slices.Clone`.
+</Callout>
+
+Um efeito relacionado: um subslice pequeno mantém vivo o array inteiro. Se você lê 10 MB de posts e guarda só `posts[:5]` por horas, os 10 MB não são liberados pelo coletor de lixo. `slices.Clone` resolve copiando só o necessário.
+
+## Funções variádicas e o operador `...`
+
+Uma função variádica aceita qualquer quantidade de argumentos no último parâmetro. Dentro dela, o parâmetro é um slice comum. `fmt.Println` e o próprio `append` são variádicas.
+
+```go
+// posts.go
+// juntar concatena os posts de vários feeds numa lista só.
+func juntar(listas ...[]Post) []Post {
+	total := 0
+	for _, l := range listas {
+		total += len(l)
+	}
+	resultado := make([]Post, 0, total)
+	for _, l := range listas {
+		resultado = append(resultado, l...) // espalha os elementos de l
+	}
+	return resultado
+}
+```
+
+Quem chama passa os argumentos soltos, `juntar(postsGo, postsRust)`, ou espalha um slice que já tem com `...`: se os lotes vieram de um laço e estão num `[][]Post`, a chamada é `juntar(lotes...)`. O mesmo `...` aparece em `append(resultado, l...)`, que acrescenta todos os elementos de `l` de uma vez.
+
+A biblioteca padrão já tem essa função: `slices.Concat(postsGo, postsRust)`, desde o Go 1.22. Escrevê-la uma vez à mão serve para entender o que ela faz.
+
+## O pacote `slices`
+
+O pacote `slices` (Go 1.21+) cobre as operações que antes todo projeto reescrevia. Ordenar os posts do mais recente para o mais antigo:
+
+```go
+// posts.go
+import (
+	"slices"
+	"strings"
+)
+
+// ordenarPorData ordena os posts do mais recente para o mais antigo, no lugar.
+func ordenarPorData(posts []Post) {
+	slices.SortFunc(posts, func(a, b Post) int {
+		return b.PublicadoEm.Compare(a.PublicadoEm)
+	})
+}
+```
+
+`SortFunc` recebe uma função de comparação que devolve negativo se `a` vem antes de `b`, positivo se vem depois e zero se tanto faz. `time.Time.Compare` devolve exatamente isso; invertendo a ordem dos argumentos (`b` comparado com `a`) a ordenação fica decrescente. A função passada como argumento é uma função anônima, assunto de dois capítulos adiante. Se a ordem de posts com a mesma data precisa ser preservada, use `slices.SortStableFunc`.
+
+Outras do dia a dia: `slices.Contains(s, v)`, `slices.Index(s, v)` (devolve -1 se não achar), `slices.IndexFunc(s, f)`, `slices.Reverse(s)`, `slices.Clone(s)`, `slices.Equal(a, b)` (slices não são comparáveis com `==`) e `slices.Delete(s, i, j)` para remover um trecho.
+
+## Slices de slices
+
+Um slice pode conter slices, o que dá uma estrutura bidimensional: uma grade, uma matriz ou, no `agregador`, a listagem dividida em páginas:
+
+```go
+// posts.go
+// dividirEmPaginas quebra a lista em páginas de até tamanho posts.
+func dividirEmPaginas(posts []Post, tamanho int) [][]Post {
+	if tamanho < 1 {
+		return nil
+	}
+	paginas := make([][]Post, 0, (len(posts)+tamanho-1)/tamanho)
+	for inicio := 0; inicio < len(posts); inicio += tamanho {
+		fim := min(inicio+tamanho, len(posts))
+		paginas = append(paginas, posts[inicio:fim:fim])
+	}
+	return paginas
+}
+```
+
+`(len(posts)+tamanho-1)/tamanho` é a divisão inteira arredondada para cima, um truque comum para calcular o número de páginas. Cada linha de um `[][]T` é um slice independente, com tamanho próprio, e precisa ser criada (com `make`, literal ou fatiamento) antes de receber valores. Desde o Go 1.23, `slices.Chunk(posts, tamanho)` faz o mesmo devolvendo um iterador.
+
+No `main`, a listagem passa a ser ordenada e paginada:
+
+```go
+// main.go (trecho do switch de comandos)
+case "listar":
+	exibiveis := postsExibiveis(posts, time.Now())
+	ordenarPorData(exibiveis)
+	for n, pagina := range dividirEmPaginas(exibiveis, 5) {
+		fmt.Printf("página %d\n", n+1)
+		for _, p := range pagina {
+			fmt.Printf("  %s  %s\n", p.PublicadoEm.Format("02/01 15:04"), p.Titulo)
+		}
+	}
+```
+
+## Slice nil e slice vazio
+
+`var s []Post` é nil; `s := []Post{}` é vazio mas não nil. Os dois têm `len` zero, aceitam `append` e `range`, e para quase todo código são equivalentes. A diferença aparece na serialização: `encoding/json` transforma o slice nil em `null` e o vazio em `[]`.
+
+<Callout type="tip" title="Listas da API devolvem [] e não null">
+Quando o `agregador` virar API, `GET /v1/posts` sem resultados deve responder `[]`, porque um cliente em JavaScript que faz `posts.map(...)` quebra com `null`. Dentro do programa, prefira o slice nil (é o valor zero e não aloca); na fronteira com JSON, garanta o vazio, por exemplo com `make([]Post, 0, len(linhas))` antes de preencher.
+</Callout>
+
+## O que esta versão ainda não faz
+
+Para achar os posts de um feed, o `agregador` ainda percorre a lista inteira; para contar quantas vezes uma palavra aparece nos títulos, precisaria de um laço dentro de outro. Ambas são buscas por **chave**, e para isso existe outra estrutura. O próximo capítulo apresenta os maps e agrupa os posts por feed com `map[string][]Post`.
+
+## Na entrevista
+
+**Qual a diferença entre array e slice em Go?** Array tem tamanho fixo que faz parte do tipo e é copiado inteiro ao ser atribuído ou passado. Slice é um cabeçalho (ponteiro, tamanho, capacidade) que enxerga um trecho de um array; copiá-lo copia só o cabeçalho, e as cópias compartilham os elementos.
+
+**O que acontece quando `append` ultrapassa a capacidade?** O runtime aloca um array maior, copia os elementos e devolve um slice que aponta para o array novo. O slice antigo continua apontando para o array antigo. Por isso o resultado do `append` precisa ser atribuído.
+
+**Por que `a := append(b, x)` pode causar bug?** Se `b` tem capacidade sobrando, `a` e `b` compartilham o array, e um segundo `append` sobre `b` sobrescreve o elemento que `a` enxerga. A prevenção é `s = append(s, x)` e limitar a capacidade de subslices expostos com `s[i:j:j]`.
+
+**Qual a diferença entre `len` e `cap`?** `len` é quantos elementos o slice enxerga e define os índices válidos; `cap` é quantos cabem a partir do início do slice até o fim do array subjacente, ou seja, até onde o `append` cresce sem realocar.
+
+**Slice nil e slice vazio são iguais?** Para `len`, `append` e `range`, sim. Mas `s == nil` só é verdadeiro para o nil, e `encoding/json` serializa o nil como `null` e o vazio como `[]`.
+
+## Pratique
+
+1. Rode os dois exemplos da armadilha (`cap` 8 e `cap` 3) e imprima `len`, `cap` e o endereço do primeiro elemento (`&comA[0]`) de cada slice para ver quando o array é compartilhado.
+2. Altere `paginar` para devolver `posts[inicio:fim]` sem o terceiro índice, escreva um `main` que faz `append` na página 1 e mostre que o primeiro post da página 2 foi sobrescrito. Depois restaure o fatiamento completo.
+3. Acrescente ao prompt o comando `pagina N`, que mostra só a página N da listagem ordenada. Trate N inválido com uma mensagem.
+4. Escreva `removerDoFeed(posts []Post, feedURL string) []Post` usando `slices.DeleteFunc` e compare com a versão escrita à mão com `continue` do capítulo anterior.
+5. Escreva `juntarSemRepetir(listas ...[]Post) []Post`, que descarta posts com a mesma `URL`. Por enquanto use `slices.ContainsFunc`; no próximo capítulo você vai trocar por um map e medir a diferença.
+
+<Quiz question="Depois de s := make([]int, 2, 10) e t := s[1:], quanto valem len(t) e cap(t)?" options={["1 e 9","1 e 10","2 e 10","1 e 1"]} answer={0} explanation="t começa no índice 1 de s: enxerga 1 elemento (len 2 - 1) e tem capacidade até o fim do array, 10 - 1 = 9." />
+
+<Quiz question="Qual a forma de evitar o bug em que dois append sobre o mesmo slice sobrescrevem um ao outro?" options={["Usar arrays em vez de slices","Chamar append só dentro de laços","Sempre atribuir o resultado do append à mesma variável e limitar a capacidade de subslices expostos","Usar len em vez de cap"]} answer={2} explanation="O bug vem de criar slices novos a partir de um base com capacidade sobrando. Com s = append(s, x) e s[i:j:j] nos subslices devolvidos, nenhum append escreve no espaço de outro slice." />
+
+<Quiz question="Como encoding/json serializa um campo []Post que é nil?" options={["[]","Omite o campo sempre","Dá erro","null"]} answer={3} explanation="O slice nil vira null e o slice vazio vira []. Por isso respostas de API que são listas devem garantir um slice vazio quando não há itens." />
+
+## Base no CodeForge
+
+- [Slices por dentro](/learn/go/slices-por-dentro): o cabeçalho do slice e o crescimento do array em mais detalhe.
+- [Arrays e slices em Go](/learn/go/arrays-e-slices): sintaxe e operações básicas com mais exercícios.
+- [Ordenação em Go](/learn/go/ordenacao): `slices.Sort`, `SortFunc` e estabilidade.
+- [Go: Maps](/learn/carreira-go/go-maps): o próximo capítulo, que troca buscas lineares por buscas por chave.
+- [Ordenação e paginação em SQL](/learn/sql/ordenacao-e-paginacao): a mesma paginação, quando os posts estiverem no banco.
+
+## Referências
+
+- [Go Slices: usage and internals](https://go.dev/blog/slices-intro)
+- [Arrays, slices (and strings): The mechanics of append](https://go.dev/blog/slices)
+- [Pacote slices](https://pkg.go.dev/slices)
+- [Especificação: slice expressions](https://go.dev/ref/spec#Slice_expressions)

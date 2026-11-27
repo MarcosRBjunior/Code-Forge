@@ -1,0 +1,548 @@
+---
+title: "Go: Testes table-driven, subtestes e httptest"
+kind: lesson
+---
+
+O `agregador` do Nível 1 funciona porque você testou cada rota com curl, uma vez, olhando a resposta. Na próxima mudança ninguém vai repetir os vinte comandos, e é aí que o bug entra: alguém troca um status, esquece um `return` depois de `responderErro` ou muda o formato do header de autenticação, e a primeira pessoa a perceber é um usuário. Testes automatizados transformam "eu verifiquei uma vez" em "o computador verifica em cada commit", e são a condição para mexer com segurança em tudo que o Nível 2 vai mudar.
+
+Este capítulo abre o Nível 2 dando ao `agregador` uma suíte de testes que roda em menos de um segundo e sem banco. O sqlc passa a gerar a interface `database.Querier`, o `apiConfig` depende dela em vez do tipo concreto, e um `querierFalso` escrito à mão faz o papel do PostgreSQL nos testes de handlers. Os testes seguem o estilo table-driven da comunidade Go, com subtestes, `httptest` para requisições e respostas falsas, e o parse do RSS sai de `urlParaFeed` para uma função pura, `parsearRSS`, que se testa com arquivos de exemplo.
+
+**Você vai aprender:**
+
+- Escrever testes com o pacote `testing` e rodar subconjuntos com `go test -run`
+- Organizar casos em tabelas com subtestes (`t.Run`) e paralelismo (`t.Parallel`)
+- Testar handlers e middlewares com `httptest.NewRequest` e `httptest.NewRecorder`
+- Trocar o banco por um fake através de uma interface gerada pelo sqlc
+- Separar lógica pura de I/O (`parsearRSS`) e usar arquivos em `testdata`
+
+## O básico do pacote testing
+
+Testes em Go são funções comuns num arquivo terminado em `_test.go`, com nome começando por `Test` e um parâmetro `*testing.T`. Não há framework, asserções mágicas nem anotações:
+
+```go
+// models_test.go
+package main
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+func TestMapearSliceNilViraArrayVazio(t *testing.T) {
+	saida := mapear([]database.Feed(nil), converterFeed)
+
+	dados, err := json.Marshal(saida)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if string(dados) != "[]" {
+		t.Errorf("JSON = %s, queria []", dados)
+	}
+}
+```
+
+`t.Errorf` registra a falha e continua; `t.Fatalf` registra e encerra o teste na hora, útil quando seguir não faz sentido (sem o JSON, não há o que comparar). A mensagem segue a convenção da comunidade: o que foi obtido, depois o que se queria.
+
+O arquivo de teste está no mesmo pacote (`package main`), então enxerga funções não exportadas como `mapear`. Os arquivos `_test.go` não entram no binário de produção.
+
+```bash
+go test ./...                       # todos os pacotes
+go test -v -run TestMapear .        # só os testes cujo nome casa com o padrão
+go test -race -cover ./...          # com detector de corridas e cobertura
+```
+
+## Table-driven: uma tabela de casos, um laço
+
+A função `auth.ObterChaveAPI` tem meia dúzia de entradas interessantes. Escrever um teste por caso repete a mesma montagem seis vezes. O estilo idiomático em Go é descrever os casos como dados e percorrê-los:
+
+```go
+// internal/auth/auth_test.go
+package auth
+
+import (
+	"errors"
+	"net/http"
+	"testing"
+)
+
+func TestObterChaveAPI(t *testing.T) {
+	t.Parallel()
+
+	testes := []struct {
+		nome      string
+		header    string
+		querChave string
+		querErro  error
+	}{
+		{nome: "chave válida", header: "ApiKey abc123", querChave: "abc123"},
+		{nome: "espaços extras", header: "  ApiKey   abc123 ", querChave: "abc123"},
+		{nome: "sem header", header: "", querErro: ErrSemAutenticacao},
+		{nome: "esquema errado", header: "Bearer abc123", querErro: ErrCabecalhoMalformado},
+		{nome: "só o esquema", header: "ApiKey", querErro: ErrCabecalhoMalformado},
+		{nome: "partes demais", header: "ApiKey abc 123", querErro: ErrCabecalhoMalformado},
+		{nome: "esquema em minúsculas", header: "apikey abc123", querErro: ErrCabecalhoMalformado},
+	}
+
+	for _, tt := range testes {
+		t.Run(tt.nome, func(t *testing.T) {
+			t.Parallel()
+
+			headers := http.Header{}
+			if tt.header != "" {
+				headers.Set("Authorization", tt.header)
+			}
+
+			chave, err := ObterChaveAPI(headers)
+			if !errors.Is(err, tt.querErro) {
+				t.Fatalf("erro = %v, queria %v", err, tt.querErro)
+			}
+			if chave != tt.querChave {
+				t.Errorf("chave = %q, queria %q", chave, tt.querChave)
+			}
+		})
+	}
+}
+```
+
+Cada caso é uma linha legível, e acrescentar um caso novo (um bug que apareceu em produção, por exemplo) custa uma linha. `errors.Is(nil, nil)` é verdadeiro, então os casos de sucesso, sem `querErro`, também passam pela mesma verificação.
+
+`t.Run` cria um **subteste** com nome próprio. A saída aponta exatamente qual caso falhou, e você pode rodar um só: espaços viram sublinhados no nome.
+
+```bash
+go test -v -run 'TestObterChaveAPI/sem_header' ./internal/auth
+# === RUN   TestObterChaveAPI/sem_header
+# --- PASS: TestObterChaveAPI/sem_header (0.00s)
+```
+
+`t.Parallel()` no teste e nos subtestes permite que rodem ao mesmo tempo. Para funções puras como esta, é ganho de graça; para testes que mexem em estado compartilhado (variáveis globais, o mesmo banco), é fonte de falhas intermitentes.
+
+<Callout type="tip" title="t.Parallel e a variável do laço">
+Antes do Go 1.22, `tt` era uma única variável reaproveitada a cada volta, e os subtestes paralelos (que só começam depois que o laço termina) enxergavam todos o último caso. O resultado eram testes que passavam testando sempre a mesma linha da tabela. O remédio era `tt := tt` no começo do laço. Com `go 1.22` ou superior no `go.mod`, cada iteração tem a própria variável, e a cópia é desnecessária.
+</Callout>
+
+## Testando a saída HTTP com httptest.NewRecorder
+
+`responderJSON` escreve num `http.ResponseWriter`. O `httptest.NewRecorder()` é um `ResponseWriter` que guarda tudo em memória, para você inspecionar depois:
+
+```go
+// json_test.go
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestResponderJSON(t *testing.T) {
+	w := httptest.NewRecorder()
+
+	responderJSON(w, http.StatusCreated, map[string]string{"nome": "Ana"})
+
+	if w.Code != http.StatusCreated {
+		t.Errorf("status = %d, queria %d", w.Code, http.StatusCreated)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type = %q, queria application/json", ct)
+	}
+	var corpo map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&corpo); err != nil {
+		t.Fatalf("corpo não é JSON: %v", err)
+	}
+	if corpo["nome"] != "Ana" {
+		t.Errorf("nome = %q, queria Ana", corpo["nome"])
+	}
+}
+```
+
+Decodificar o corpo, em vez de comparar a string inteira, deixa o teste imune a detalhes irrelevantes como a ordem das chaves ou uma quebra de linha no fim.
+
+## Uma interface entre os handlers e o banco
+
+Os handlers chamam `apiCfg.DB.ObterUsuarioPorChaveAPI`, `apiCfg.DB.ExcluirInscricao` e outros. Enquanto `DB` for `*database.Queries`, um tipo concreto que fala com o PostgreSQL, todo teste de handler precisa de um banco rodando. A saída é depender de uma interface, e o sqlc a gera para você:
+
+```yaml
+# sqlc.yaml (trecho: em gen.go, ao lado de package e out)
+        emit_interface: true
+```
+
+```bash
+sqlc generate
+```
+
+Aparece `internal/database/querier.go`, com a interface `Querier` listando todos os métodos das queries, e uma linha `var _ Querier = (*Queries)(nil)` que faz o compilador garantir que o tipo concreto a implementa. O `apiConfig` passa a depender da interface:
+
+```go
+// main.go
+type apiConfig struct {
+	DB database.Querier
+}
+```
+
+Nada mais muda no `main`: `apiConfig{DB: database.New(conn)}` continua compilando, porque `*database.Queries` satisfaz `database.Querier` implicitamente. É a implementação implícita de interfaces do Go trabalhando a seu favor. O scraper continua recebendo `*database.Queries` por enquanto; o capítulo de `context` o passa para a interface também.
+
+## O querierFalso
+
+A interface tem uma dúzia de métodos, e cada teste usa dois ou três. Implementar todos à mão, com corpos vazios, seria ruído. Em Go, você pode **embutir a interface** numa struct: a struct passa a satisfazer a interface, e você sobrescreve só o que precisa.
+
+```go
+// querier_falso_test.go
+package main
+
+import (
+	"context"
+	"database/sql"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+// querierFalso substitui o banco nos testes. Métodos não sobrescritos
+// chamam o Querier embutido, que é nil, e o teste entra em pânico:
+// é o aviso de que o handler usou algo que o teste não previu.
+type querierFalso struct {
+	database.Querier
+
+	erro     error // devolvido por todos os métodos, se definido
+	usuarios map[string]database.Usuario
+
+	// registros das chamadas, para as asserções
+	excluidas []database.ExcluirInscricaoParams
+}
+
+func (q *querierFalso) ObterUsuarioPorChaveAPI(ctx context.Context, chave string) (database.Usuario, error) {
+	if q.erro != nil {
+		return database.Usuario{}, q.erro
+	}
+	u, ok := q.usuarios[chave]
+	if !ok {
+		return database.Usuario{}, sql.ErrNoRows
+	}
+	return u, nil
+}
+
+func (q *querierFalso) ExcluirInscricao(ctx context.Context, arg database.ExcluirInscricaoParams) error {
+	q.excluidas = append(q.excluidas, arg)
+	return q.erro
+}
+```
+
+O fake imita o comportamento que importa: chave desconhecida devolve `sql.ErrNoRows`, exatamente como o sqlc faria. Ele também registra os argumentos recebidos, para o teste verificar que o handler passou o usuário certo.
+
+<Callout type="warning" title="Interface embutida nil entra em pânico">
+Se um handler chamar um método que o `querierFalso` não sobrescreveu, a chamada vai para o `database.Querier` embutido, que é nil, e o teste para com `invalid memory address or nil pointer dereference`. Isso é intencional: o pânico mostra que o código usou algo que o teste não preparou. Mas lembre-se dessa origem quando vir o erro, e nunca use esse truque fora de testes.
+</Callout>
+
+Fake escrito à mão, mock gerado (gomock, mockery) ou banco real? Para handlers, um fake pequeno costuma ganhar: não exige ferramenta, lê-se como código comum e testa comportamento ("devolveu 401") em vez de interação ("chamou o método X uma vez com Y"). O que ele não testa é o SQL; isso fica para os testes de integração do próximo capítulo.
+
+## Testando o middleware
+
+```go
+// middleware_auth_test.go
+package main
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+func TestMiddlewareAuth(t *testing.T) {
+	ana := database.Usuario{ID: uuid.New(), Nome: "Ana", ChaveApi: "chave-da-ana"}
+
+	testes := []struct {
+		nome       string
+		header     string
+		erroBanco  error
+		querStatus int
+	}{
+		{"chave válida", "ApiKey chave-da-ana", nil, http.StatusOK},
+		{"sem header", "", nil, http.StatusUnauthorized},
+		{"chave desconhecida", "ApiKey outra", nil, http.StatusUnauthorized},
+		{"banco fora do ar", "ApiKey chave-da-ana", errors.New("conexão recusada"), http.StatusInternalServerError},
+	}
+
+	for _, tt := range testes {
+		t.Run(tt.nome, func(t *testing.T) {
+			t.Parallel()
+
+			db := &querierFalso{
+				usuarios: map[string]database.Usuario{ana.ChaveApi: ana},
+				erro:     tt.erroBanco,
+			}
+			apiCfg := &apiConfig{DB: db}
+
+			var recebido database.Usuario
+			handler := apiCfg.middlewareAuth(func(w http.ResponseWriter, r *http.Request, u database.Usuario) {
+				recebido = u
+				w.WriteHeader(http.StatusOK)
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/v1/usuarios", nil)
+			if tt.header != "" {
+				req.Header.Set("Authorization", tt.header)
+			}
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != tt.querStatus {
+				t.Fatalf("status = %d, queria %d (corpo: %s)", w.Code, tt.querStatus, w.Body)
+			}
+			if tt.querStatus == http.StatusOK && recebido.ID != ana.ID {
+				t.Errorf("handler recebeu o usuário %v, queria %v", recebido.ID, ana.ID)
+			}
+		})
+	}
+}
+```
+
+`httptest.NewRequest` monta uma `*http.Request` de servidor (com `RemoteAddr`, contexto e corpo prontos) sem abrir conexão. Chamar `handler.ServeHTTP(w, req)` executa o middleware de verdade, e o handler de teste anota o usuário que chegou. Cada subteste cria o próprio fake, então o paralelismo é seguro.
+
+Os casos cobrem exatamente as decisões do capítulo de autenticação: sem header e chave desconhecida são 401, banco fora do ar é 500. Se alguém "simplificar" o middleware e responder 401 para todo erro, o terceiro caso falha.
+
+## Handlers autenticados, sem o middleware
+
+Como `handlerAutenticado` recebe o usuário como parâmetro, os handlers se testam chamando-os direto, sem chave nem middleware: o usuário é só um valor que o teste monta. O único cuidado extra está nos parâmetros de caminho. `handlerExcluirInscricao` lê o id com `chi.URLParam`, que procura o valor no contexto da requisição, preenchido pelo roteador. Chamando o handler direto, você mesmo coloca o contexto de rota:
+
+```go
+// handler_inscricao_test.go
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+func requisicaoComParametro(metodo, caminho, chave, valor string) *http.Request {
+	req := httptest.NewRequest(metodo, caminho, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add(chave, valor)
+	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+}
+
+func TestHandlerExcluirInscricao(t *testing.T) {
+	usuario := database.Usuario{ID: uuid.New()}
+	inscricaoID := uuid.New()
+
+	testes := []struct {
+		nome       string
+		idNaURL    string
+		erroBanco  error
+		querStatus int
+	}{
+		{"exclui", inscricaoID.String(), nil, http.StatusNoContent},
+		{"id inválido", "abc", nil, http.StatusBadRequest},
+		{"falha no banco", inscricaoID.String(), errors.New("timeout"), http.StatusInternalServerError},
+	}
+
+	for _, tt := range testes {
+		t.Run(tt.nome, func(t *testing.T) {
+			t.Parallel()
+			db := &querierFalso{erro: tt.erroBanco}
+			apiCfg := &apiConfig{DB: db}
+
+			req := requisicaoComParametro(http.MethodDelete, "/v1/inscricoes/"+tt.idNaURL, "inscricaoID", tt.idNaURL)
+			w := httptest.NewRecorder()
+			apiCfg.handlerExcluirInscricao(w, req, usuario)
+
+			if w.Code != tt.querStatus {
+				t.Fatalf("status = %d, queria %d", w.Code, tt.querStatus)
+			}
+			if tt.querStatus == http.StatusNoContent {
+				quer := database.ExcluirInscricaoParams{ID: inscricaoID, UsuarioID: usuario.ID}
+				if len(db.excluidas) != 1 || db.excluidas[0] != quer {
+					t.Errorf("chamadas a ExcluirInscricao = %v, queria [%v]", db.excluidas, quer)
+				}
+			}
+		})
+	}
+}
+```
+
+A última verificação é o teste de segurança do capítulo de feeds: o handler precisa mandar ao banco o `UsuarioID` do usuário autenticado, e não outro. Se alguém remover o filtro por dono, este teste falha. As structs de parâmetros do sqlc só têm campos comparáveis, por isso `!=` funciona direto.
+
+## parsearRSS: separar o puro do impuro
+
+`urlParaFeed` faz duas coisas: busca bytes na rede e interpreta XML. A primeira é lenta, depende de um servidor externo e falha por motivos alheios ao seu código. A segunda é uma função pura: mesma entrada, mesma saída. Separando-as, a parte que tem lógica se testa sem rede:
+
+```go
+// rss.go (trechos alterados)
+type RSSFeed struct {
+	XMLName xml.Name `xml:"rss"`
+	Channel struct {
+		Title       string    `xml:"title"`
+		Link        string    `xml:"link"`
+		Description string    `xml:"description"`
+		Language    string    `xml:"language"`
+		Item        []RSSItem `xml:"item"`
+	} `xml:"channel"`
+}
+
+func urlParaFeed(urlFeed string) (RSSFeed, error) {
+	// ... requisição, status e io.ReadAll como antes ...
+	return parsearRSS(dados)
+}
+
+// parsearRSS interpreta um documento RSS 2.0, sem I/O.
+func parsearRSS(dados []byte) (RSSFeed, error) {
+	var feed RSSFeed
+	if err := xml.Unmarshal(dados, &feed); err != nil {
+		return RSSFeed{}, fmt.Errorf("XML inválido: %w", err)
+	}
+	return feed, nil
+}
+```
+
+O campo `XMLName` com a tag `xml:"rss"` não estava no capítulo do scraper, e os testes mostram por que ele faz falta: sem ele, `xml.Unmarshal` aceita qualquer XML bem formado, inclusive uma página XHTML, e devolve um feed com zero itens e nenhum erro. Com ele, um elemento raiz diferente de `rss` vira erro.
+
+Os testes usam arquivos reais na pasta `testdata`, que o `go build` ignora e o `go test` encontra pelo caminho relativo (o diretório de trabalho dos testes é o do pacote):
+
+```xml
+<!-- testdata/feed.xml -->
+<rss version="2.0">
+  <channel>
+    <title>Blog da Ana</title>
+    <item>
+      <title>Primeiro post</title>
+      <link>https://ana.exemplo/1</link>
+      <pubDate>Mon, 23 Nov 2026 14:05:00 +0000</pubDate>
+    </item>
+    <item>
+      <title>Segundo post</title>
+      <link>https://ana.exemplo/2</link>
+      <description>Com descrição &amp; entidade</description>
+      <pubDate>Tue, 24 Nov 2026 09:00:00 -0300</pubDate>
+    </item>
+  </channel>
+</rss>
+```
+
+```go
+// rss_test.go
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+)
+
+func TestParsearRSS(t *testing.T) {
+	dados, err := os.ReadFile(filepath.Join("testdata", "feed.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	feed, err := parsearRSS(dados)
+	if err != nil {
+		t.Fatalf("parsearRSS: %v", err)
+	}
+
+	quer := []RSSItem{
+		{Title: "Primeiro post", Link: "https://ana.exemplo/1", PubDate: "Mon, 23 Nov 2026 14:05:00 +0000"},
+		{Title: "Segundo post", Link: "https://ana.exemplo/2", Description: "Com descrição & entidade", PubDate: "Tue, 24 Nov 2026 09:00:00 -0300"},
+	}
+	if diff := cmp.Diff(quer, feed.Channel.Item); diff != "" {
+		t.Errorf("itens diferentes (-quer +obtido):\n%s", diff)
+	}
+}
+
+func TestParsearRSSInvalido(t *testing.T) {
+	testes := map[string]string{
+		"vazio":      "",
+		"truncado":   "<rss><channel><item>",
+		"outra raiz": "<html><body>não é RSS</body></html>",
+	}
+	for nome, entrada := range testes {
+		t.Run(nome, func(t *testing.T) {
+			if _, err := parsearRSS([]byte(entrada)); err == nil {
+				t.Error("esperava erro, obteve nil")
+			}
+		})
+	}
+}
+```
+
+`cmp.Diff`, do módulo `github.com/google/go-cmp` (instale com `go get github.com/google/go-cmp/cmp`), compara estruturas inteiras e mostra só o que difere, com `-` para o esperado e `+` para o obtido. Para structs grandes, isso economiza muito tempo de leitura em relação a `reflect.DeepEqual`, que só diz "diferente". Tabelas em map, como em `TestParsearRSSInvalido`, também são comuns; a ordem de execução fica aleatória, o que ajuda a revelar dependências escondidas entre casos.
+
+<Callout type="note" title="Testes de caixa-preta com package _test">
+Para pacotes que não são `main`, você pode declarar o arquivo de teste como `package auth_test`. Ele passa a enxergar só a API exportada, como um usuário do pacote, e qualquer quebra de compatibilidade aparece no teste. O pacote `main` não pode ser importado, então seus testes ficam no próprio pacote; mais um motivo para o capítulo de arquitetura mover os handlers para `internal/api`.
+</Callout>
+
+## Rodando e medindo
+
+```bash
+go test ./...
+# ok   github.com/seu-usuario/agregador                0.021s
+# ok   github.com/seu-usuario/agregador/internal/auth  0.004s
+
+go test -race -coverprofile=cobertura.out ./...
+go tool cover -func=cobertura.out | tail -1
+# total:  (statements)  61.4%
+go tool cover -html=cobertura.out
+```
+
+Cobertura é uma lanterna, não uma meta: mostra em vermelho o que nenhum teste executa (o caminho de erro de `CriarFeed`, por exemplo). Cem por cento de linhas executadas não garante nenhuma asserção útil. O `-race` vale desde já: os subtestes rodam em paralelo, e o detector apontaria um fake compartilhado entre eles.
+
+## O que esta versão ainda não faz
+
+Os testes cobrem handlers, middleware e parse sem tocar no banco, e por isso mesmo não provam que o SQL está certo: um `JOIN` errado em `PostsDoUsuario` ou uma migração quebrada passam ilesos. Também não há testes contra entradas maliciosas no parse do XML nem medida de desempenho. O próximo capítulo sobe um PostgreSQL de verdade num container durante os testes, aplica as migrações com goose, acrescenta fuzzing ao `parsearRSS` e benchmarks com `b.Loop()`.
+
+## Na entrevista
+
+**O que é um teste table-driven?** Um teste que descreve os casos como uma slice de structs (entrada e resultado esperado) e os percorre num laço, geralmente com `t.Run` para cada caso. Acrescentar casos é barato e a lógica de verificação fica num lugar só.
+
+**Qual a diferença entre `t.Error` e `t.Fatal`?** `t.Error` marca a falha e continua o teste; `t.Fatal` marca e encerra o teste (ou subteste) atual. Use `Fatal` quando continuar não faz sentido, e nunca o chame de outra goroutine que não a do teste.
+
+**Como testar um handler HTTP sem subir servidor?** Com `httptest.NewRequest` para montar a requisição e `httptest.NewRecorder` como `ResponseWriter`, chamando `ServeHTTP` ou o handler direto. Para testes que precisam de uma URL real, `httptest.NewServer`.
+
+**Como isolar o banco nos testes de handler?** Fazendo o handler depender de uma interface (aqui, `database.Querier`, gerada com `emit_interface`) e passando uma implementação falsa. O SQL em si é coberto por testes de integração com banco real.
+
+**Por que separar `parsearRSS` de `urlParaFeed`?** Porque a lógica de interpretação é pura e se testa com bytes fixos, rápida e deterministicamente. A parte de rede fica fina e é testada à parte, com `httptest.NewServer` ou na integração.
+
+## Pratique
+
+1. Ative `emit_interface`, troque o tipo de `apiConfig.DB` e rode `go build`. Depois escreva todos os testes deste capítulo e deixe `go test -race ./...` passando.
+2. Acrescente a `querierFalso` os métodos `CriarFeed` e `CriarInscricao` e teste `handlerCriarFeed`: JSON inválido, nome vazio, URL `ftp://`, falha na inscrição e sucesso com 201.
+3. Teste `urlParaFeed` sem internet: suba um `httptest.NewServer` que devolve `testdata/feed.xml`, outro que devolve 500 e outro que nunca responde (com um cliente de timeout curto).
+4. Teste `handlerPostsDoUsuario` com a tabela de limites (vazio vira 20, `5`, `500` vira 100, `0` e `abc` viram 400): acrescente `PostsDoUsuario` ao fake, registrando os parâmetros recebidos, e confira que nos casos de 400 o banco nem é consultado. Faça o mesmo, em outra tabela, para `parsearData`, comparando datas com `Equal` e não com `==`.
+5. Rode a cobertura, abra o HTML e escolha o trecho vermelho mais arriscado do `agregador`. Escreva o teste que o cobre e explique por que o escolheu.
+
+<Quiz question="O que acontece quando um handler chama um método que o querierFalso não sobrescreveu?" options={["O método devolve valores zero e nil","O compilador recusa o teste","A chamada vai para a interface embutida nil e o teste entra em pânico","O Go chama o método do *database.Queries real"]} answer={2} explanation="Embutir a interface faz a struct satisfazê-la, mas o valor embutido é nil. Chamar um método nele causa nil pointer dereference, o que denuncia uma chamada não prevista." />
+
+<Quiz question="Como rodar só o subteste 'sem header' de TestObterChaveAPI?" options={["go test -run TestObterChaveAPI.sem header","go test -run 'TestObterChaveAPI/sem_header'","go test -sub sem_header","go test -v TestObterChaveAPI sem header"]} answer={1} explanation="O -run aceita padrões separados por barra para cada nível de subteste, e espaços no nome do subteste viram sublinhados." />
+
+<Quiz question="Por que acrescentar XMLName com a tag rss à struct RSSFeed?" options={["Para o XML ser gerado com indentação","Porque encoding/xml exige XMLName em toda struct","Para aceitar feeds Atom","Para que documentos com outra raiz, como uma página XHTML, gerem erro em vez de um feed vazio"]} answer={3} explanation="Sem XMLName, Unmarshal ignora o nome do elemento raiz e aceita qualquer XML bem formado. Com a tag, uma raiz diferente de rss produz erro." />
+
+## Base no CodeForge
+
+- [Go: Posts, valores nulos e paginação](/learn/carreira-go/go-posts-null-paginacao): o estado do `agregador` que estes testes protegem.
+- [Go: Interfaces, type assertions e type switches](/learn/carreira-go/go-interfaces): implementação implícita e interfaces embutidas.
+- [Injeção de dependência](/learn/lld/injecao-de-dependencia): depender de abstrações para poder trocar a implementação.
+- [Princípio da inversão de dependência](/learn/lld/dip): o mesmo raciocínio, do ponto de vista do design.
+- [Go: Testes de integração com banco, fuzzing e benchmarks](/learn/carreira-go/go-testes-integracao-fuzzing-benchmarks): o próximo passo da suíte.
+
+## Referências
+
+- [Pacote testing](https://pkg.go.dev/testing)
+- [Pacote net/http/httptest](https://pkg.go.dev/net/http/httptest)
+- [Go Wiki: TableDrivenTests](https://go.dev/wiki/TableDrivenTests)
+- [sqlc: opção emit_interface](https://docs.sqlc.dev/en/latest/reference/config.html#go)
+- [go-cmp](https://pkg.go.dev/github.com/google/go-cmp/cmp)

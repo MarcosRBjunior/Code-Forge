@@ -1,0 +1,347 @@
+---
+title: "Go: Docker com imagens multi-stage e distroless"
+kind: lesson
+---
+
+"Na minha máquina funciona" é a frase que mais custa caro em back-end. O servidor de produção tem outra versão do sistema operacional, outra variável de ambiente, outro PostgreSQL, e o programa que passou em todos os testes quebra no primeiro minuto. Um contêiner resolve isso empacotando o binário junto com tudo de que ele precisa para rodar, e a mesma imagem que você testou é a que vai para produção.
+
+Go é a linguagem mais fácil de conteinerizar que existe: o compilador gera um único binário estático, sem interpretador nem bibliotecas para instalar. Neste capítulo o `agregador` ganha um `Dockerfile` multi-stage que compila `cmd/api` e `cmd/scraper` numa imagem com o toolchain e copia só o binário para uma imagem distroless de poucos megabytes, rodando sem root. Um `compose.yaml` sobe PostgreSQL, migrações e os dois serviços com um comando.
+
+**Você vai aprender:**
+
+- Gerar um binário Go estático com `CGO_ENABLED=0`, `-trimpath` e `-ldflags`
+- Escrever um Dockerfile multi-stage com cache de módulos e de compilação
+- Escolher entre `scratch`, Alpine e distroless, e rodar como usuário sem privilégios
+- Embutir as migrações goose num binário `cmd/migrar` com `embed`
+- Orquestrar banco, migração, API e scraper com Docker Compose e encerramento gracioso
+
+## Por que Go combina tanto com contêiner
+
+Uma imagem de Python ou Node precisa carregar o interpretador, as bibliotecas do sistema e a pasta de dependências. Uma imagem de Go precisa carregar um arquivo. Isso tem três consequências práticas:
+
+- **Imagem pequena.** Menos bytes para baixar a cada deploy, o que acelera o início de novas réplicas quando o tráfego sobe.
+- **Superfície de ataque mínima.** Sem shell, sem gerenciador de pacotes, sem `curl`: um invasor que consiga executar código no processo encontra pouca coisa para usar, e o scanner de vulnerabilidades encontra pouca coisa para apontar.
+- **Compilação cruzada trivial.** `GOOS=linux GOARCH=arm64 go build` gera um binário para servidores ARM a partir de um notebook x86, sem emulação.
+
+O que pode atrapalhar é o cgo. Se algum pacote usa código C (o driver SQLite clássico, por exemplo), o binário passa a depender da `libc` da máquina onde foi compilado. O `agregador` usa `pgx`, que é Go puro, então dá para desligar o cgo e obter um binário totalmente estático.
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/api ./cmd/api
+file bin/api
+# bin/api: ELF 64-bit LSB executable, x86-64, statically linked, stripped
+ls -lh bin/api
+# cerca de 15 MB
+```
+
+Cada flag tem um porquê:
+
+- `CGO_ENABLED=0` garante que nada será ligado à `libc`. Também troca o resolvedor de DNS pelo implementado em Go, que funciona sem `/etc/nsswitch.conf`.
+- `-trimpath` remove os caminhos absolutos da sua máquina dos metadados do binário, o que torna a build reproduzível e não vaza `/home/seu-nome` em stack traces.
+- `-ldflags="-s -w"` retira a tabela de símbolos e a informação de depuração DWARF. O binário fica uns 30% menor; stack traces de panic continuam funcionando, mas depuradores como o Delve perdem informação.
+
+## Versão no binário com `-X`
+
+Quando um erro aparece em produção, a primeira pergunta é "que versão está rodando?". O linker sabe sobrescrever variáveis string de pacote na compilação:
+
+```go
+// cmd/api/main.go (trecho)
+package main
+
+// versao é preenchida na build: -ldflags "-X main.versao=v1.4.0".
+var versao = "dev"
+
+func main() {
+	// ... carrega a config e cria o logger como no capítulo de slog
+	logger.Info("iniciando api", "versao", versao)
+	// ...
+}
+```
+
+```bash
+go build -ldflags="-s -w -X main.versao=$(git describe --tags --always)" -o bin/api ./cmd/api
+```
+
+Desde o Go 1.18 o binário também carrega, sozinho, o commit e se havia alterações não commitadas, acessíveis com `debug.ReadBuildInfo()` (pacote `runtime/debug`) ou com `go version -m bin/api`. O `-X` continua útil para um número de versão legível.
+
+## As migrações dentro de um binário
+
+Na sua máquina você roda `goose` instalado com `go install`. Dentro de contêineres, ter mais uma ferramenta para instalar na imagem é atrito. A alternativa idiomática é embutir os arquivos `.sql` num binário Go com a diretiva `//go:embed` e usar o goose como biblioteca. Como `go:embed` não aceita caminhos com `..`, o arquivo que declara o embed fica na própria pasta das migrações:
+
+```go
+// sql/schema/schema.go
+// Package schema expõe as migrações goose embutidas no binário.
+package schema
+
+import "embed"
+
+//go:embed *.sql
+var Migracoes embed.FS
+```
+
+```go
+// cmd/migrar/main.go
+package main
+
+import (
+	"database/sql"
+	"log/slog"
+	"os"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+
+	"github.com/seu-usuario/agregador/sql/schema"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := migrar(os.Getenv("DB_URL")); err != nil {
+		logger.Error("migração falhou", "erro", err)
+		os.Exit(1)
+	}
+	logger.Info("migrações aplicadas")
+}
+
+func migrar(dbURL string) error {
+	db, err := sql.Open("pgx", dbURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	goose.SetBaseFS(schema.Migracoes)
+	if err := goose.SetDialect("postgres"); err != nil {
+		return err
+	}
+	return goose.Up(db, ".")
+}
+```
+
+O sqlc continua lendo `sql/schema` normalmente: ele só considera os arquivos `.sql` da pasta. Agora o mesmo binário aplica as migrações no Compose, no CI e, mais adiante, num Job do Kubernetes. O goose guarda o que já rodou na tabela `goose_db_version`, então executar `migrar` duas vezes é seguro.
+
+## O Dockerfile multi-stage
+
+Um Dockerfile ingênuo partiria de `golang:1.25`, copiaria o código e rodaria `go build`. Funciona, mas a imagem final carrega o compilador, o cache de módulos e o código-fonte: perto de 1 GB. O build **multi-stage** usa uma imagem para compilar e outra, mínima, para rodar. Só o que você copia explicitamente passa de um estágio para o outro.
+
+```dockerfile
+# Dockerfile
+
+# ---------- estágio 1: compilação ----------
+FROM golang:1.25 AS build
+WORKDIR /src
+
+# Dependências primeiro: esta camada só é refeita quando go.mod ou go.sum mudam.
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+
+COPY . .
+
+ARG SERVICO=api
+ARG VERSAO=dev
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux \
+    go build -trimpath \
+      -ldflags="-s -w -X main.versao=${VERSAO}" \
+      -o /out/app ./cmd/${SERVICO}
+
+# ---------- estágio 2: execução ----------
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/app /app
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/app"]
+```
+
+O que cada decisão evita:
+
+- **`COPY go.mod go.sum` antes do resto.** O Docker reaproveita uma camada enquanto as entradas dela não mudam. Se você copiasse tudo de uma vez, editar um handler invalidaria o `go mod download` e todo build baixaria as dependências de novo.
+- **`--mount=type=cache`** (BuildKit) mantém o cache de módulos e o cache de compilação do Go entre builds, fora das camadas da imagem. Uma mudança num arquivo recompila só os pacotes afetados, como acontece na sua máquina.
+- **`ARG SERVICO`** permite gerar `api`, `scraper` e `migrar` do mesmo Dockerfile. Uma imagem por binário mantém cada uma pequena e com uma responsabilidade.
+- **`ENTRYPOINT ["/app"]` em forma de lista (exec form).** O binário vira o PID 1 e recebe o `SIGTERM` do `docker stop` diretamente. Na forma de texto (`ENTRYPOINT /app`) o Docker envolveria o processo num `/bin/sh -c`, que não existe na distroless e, nas imagens que têm shell, engole o sinal.
+
+```bash
+docker build -t agregador-api .
+docker build --build-arg SERVICO=scraper -t agregador-scraper .
+docker build --build-arg SERVICO=migrar -t agregador-migrar .
+docker images | grep agregador
+# agregador-api       latest   ...   cerca de 17 MB
+```
+
+Para builds multiplataforma, o estágio de compilação pode rodar na arquitetura da máquina e compilar de forma cruzada: troque a primeira linha por `FROM --platform=$BUILDPLATFORM golang:1.25 AS build`, declare `ARG TARGETOS TARGETARCH` e use `GOOS=$TARGETOS GOARCH=$TARGETARCH` no `go build`. Com `docker buildx build --platform linux/amd64,linux/arm64` você gera as duas imagens sem emular o compilador.
+
+<Callout type="warning" title="Sem .dockerignore, o contexto vai inteiro para o build">
+O `COPY . .` copia tudo o que está no contexto: `.git`, `.env` com a senha do banco, binários em `bin/`. Além de deixar o build lento, um `.env` copiado vira parte de uma camada da imagem e pode ser extraído por qualquer pessoa que tenha a imagem, mesmo que um passo posterior apague o arquivo. Crie um `.dockerignore` com pelo menos `.git`, `.env*`, `bin/`, `*.test` e `coverage.out`.
+</Callout>
+
+## scratch, Alpine ou distroless
+
+A imagem final precisa de quase nada, mas esse "quase" importa:
+
+| Base | Tamanho | Shell | Certificados CA | Usuário sem root | Fuso horário |
+|---|---|---|---|---|---|
+| `scratch` | 0 | não | você copia | você cria | você copia ou embute |
+| `alpine` | cerca de 8 MB | sim | via `apk` | você cria | via `apk` |
+| `distroless/static-debian12:nonroot` | cerca de 2 MB | não | sim | `nonroot` (UID 65532) | sim |
+
+O scraper faz requisições HTTPS para feeds do mundo inteiro. Sem os certificados das autoridades certificadoras em `/etc/ssl/certs`, toda chamada falha com `x509: certificate signed by unknown authority`. Com `scratch`, você teria de copiá-los do estágio de build e criar um `/etc/passwd` para o usuário. A distroless `static` já traz certificados, `tzdata` e o usuário `nonroot`, sem shell nem gerenciador de pacotes. Alpine é a escolha quando você precisa de um shell para depurar, ao custo de mais pacotes para manter atualizados; e ela usa `musl` em vez de `glibc`, irrelevante para um binário com `CGO_ENABLED=0`, mas uma fonte clássica de bugs quando o cgo está ligado.
+
+Se quiser independência total do sistema de arquivos para fuso horário, importe `_ "time/tzdata"` no `main`: o banco de fusos (cerca de 450 KB) vai embutido no binário e `time.LoadLocation("America/Sao_Paulo")` funciona até no `scratch`.
+
+<Callout type="tip" title="Depurar uma imagem sem shell">
+Não dá para fazer `docker exec -it ... sh` numa distroless. Para investigar, use a variante `gcr.io/distroless/static-debian12:debug-nonroot`, que inclui um shell busybox, só durante a investigação; ou anexe um contêiner de depuração que compartilha o namespace de processos, como `docker run --rm -it --pid=container:agregador-api-1 busybox`. No Kubernetes, o equivalente é `kubectl debug` com contêiner efêmero.
+</Callout>
+
+## Rodando sem root
+
+Por padrão um contêiner roda como `root` (UID 0). Os namespaces do kernel isolam esse root do root da máquina, mas uma falha no runtime ou um volume montado com permissões frouxas transformam isso num problema sério. A tag `:nonroot` e o `USER nonroot:nonroot` fazem o processo rodar com UID 65532. A consequência prática é uma só: o processo não pode escutar em portas abaixo de 1024 sem capacidades extras. Por isso a API escuta em `8080`, e quem quiser a 80 mapeia a porta no Compose ou no load balancer.
+
+O sistema de arquivos da imagem também deve ser tratado como somente leitura. O `agregador` não escreve em disco (logs vão para a saída padrão, dados vão para o PostgreSQL), o que permite rodar com `read_only: true` no Compose.
+
+## Docker Compose: o ambiente completo
+
+```yaml
+# compose.yaml
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: agregador
+      POSTGRES_PASSWORD: agregador
+      POSTGRES_DB: agregador
+    ports:
+      - "5432:5432"
+    volumes:
+      - dados-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agregador -d agregador"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  migrar:
+    build:
+      context: .
+      args:
+        SERVICO: migrar
+    environment:
+      DB_URL: postgres://agregador:agregador@postgres:5432/agregador?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      args:
+        SERVICO: api
+    environment:
+      PORT: "8080"
+      DB_URL: postgres://agregador:agregador@postgres:5432/agregador?sslmode=disable
+      AMBIENTE: dev
+      JWT_SEGREDO: segredo-de-desenvolvimento-troque-em-producao
+    ports:
+      - "8080:8080"
+    read_only: true
+    stop_grace_period: 20s
+    depends_on:
+      migrar:
+        condition: service_completed_successfully
+
+  scraper:
+    build:
+      context: .
+      args:
+        SERVICO: scraper
+    environment:
+      DB_URL: postgres://agregador:agregador@postgres:5432/agregador?sslmode=disable
+      AMBIENTE: dev
+    read_only: true
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 256M
+    depends_on:
+      migrar:
+        condition: service_completed_successfully
+
+volumes:
+  dados-postgres:
+```
+
+Use os nomes de variáveis que o seu `internal/config` lê; os acima são os do projeto da carreira. Repare em três detalhes:
+
+- **O host do banco é `postgres`, não `localhost`.** Dentro da rede do Compose, cada serviço é encontrado pelo nome. `localhost` dentro do contêiner da API é o próprio contêiner da API.
+- **A ordem de subida é garantida por condições, não pela ordem do arquivo.** `service_healthy` espera o `pg_isready` passar, e `service_completed_successfully` só sobe API e scraper depois que `migrar` terminou com código 0. Se a migração falhar, nada sobe com o schema errado.
+- **`stop_grace_period`** dá tempo para o graceful shutdown do capítulo de context: o `docker compose down` manda `SIGTERM`, a API para de aceitar conexões e termina as requisições em andamento, o scraper termina a rodada atual. Passado o prazo, vem o `SIGKILL`.
+
+```bash
+docker compose up --build -d
+docker compose logs -f api
+curl -i localhost:8080/v1/healthz
+# HTTP/1.1 200 OK
+docker compose down        # mantém o volume do banco
+docker compose down -v     # apaga os dados também
+```
+
+Os limites de CPU do scraper também conversam com o runtime: desde o Go 1.25, o valor padrão de `GOMAXPROCS` respeita o limite de CPU do cgroup do contêiner (arredondado para cima) e é reajustado se o limite mudar. Antes disso, um contêiner limitado a 1 CPU num servidor de 64 núcleos criava 64 threads de execução e sofria throttling, e a solução era a biblioteca `automaxprocs`. Com `go 1.25` no `go.mod`, isso vem de graça.
+
+<Callout type="warning" title="Healthcheck sem curl">
+É comum copiar `HEALTHCHECK CMD curl -f http://localhost:8080/v1/healthz` de exemplos. Na distroless não existe `curl` nem shell, e o healthcheck falha para sempre, marcando o contêiner como unhealthy. Ou o orquestrador faz a checagem por fora (é o que as probes do Kubernetes fazem, num capítulo adiante), ou o próprio binário ganha um modo de checagem, por exemplo `/app -healthcheck`, que faz um GET em si mesmo e sai com código 0 ou 1.
+</Callout>
+
+## Segredos e imagens em produção
+
+Segredos não entram na imagem, nem por `ENV` nem por `ARG`: ambos ficam gravados nos metadados das camadas e aparecem em `docker history`. Eles entram na hora de rodar, por variável de ambiente injetada pelo orquestrador ou por arquivo montado. O `JWT_SEGREDO` no `compose.yaml` acima é aceitável porque é um valor de desenvolvimento, sem valor fora da sua máquina.
+
+Duas práticas fecham o capítulo. Fixe a versão da imagem base (`golang:1.25`, não `golang:latest`), e em produção considere fixar pelo digest (`@sha256:...`), para que a mesma tag não traga uma imagem diferente amanhã. E escaneie a imagem: `docker scout cves agregador-api` ou `trivy image agregador-api` listam vulnerabilidades conhecidas nas camadas. Numa distroless a lista costuma ser curta; o `govulncheck` do capítulo de segurança cuida das dependências Go que o scanner de imagem nem sempre enxerga.
+
+## O que esta versão ainda não faz
+
+As imagens existem só na sua máquina, e nada garante que o código que chega à branch principal passa no lint, nos testes com `-race` e nos testes de integração. O próximo capítulo monta a integração contínua no GitHub Actions: cada pull request roda as verificações, e cada merge na `main` gera e publica as três imagens no GitHub Container Registry.
+
+## Na entrevista
+
+**Por que usar build multi-stage?** Para separar o ambiente de compilação do ambiente de execução. O estágio de build tem o toolchain e o código-fonte; a imagem final recebe só o binário. Isso reduz o tamanho de cerca de 1 GB para dezenas de MB e remove ferramentas que um invasor poderia usar.
+
+**O que `CGO_ENABLED=0` muda?** Desliga a integração com C, então o binário não depende da `libc` e roda em imagens sem sistema operacional, como `scratch` e distroless. Também passa a usar o resolvedor DNS escrito em Go. O custo é não poder usar pacotes que dependem de cgo.
+
+**Por que a distroless e não a `scratch`?** A distroless `static` traz certificados CA, dados de fuso horário e um usuário sem privilégios prontos, continuando sem shell e sem gerenciador de pacotes. Com `scratch` você precisa copiar cada um desses itens à mão, e esquecer os certificados quebra qualquer chamada HTTPS.
+
+**Por que o ENTRYPOINT deve estar em exec form?** Para que o binário seja o PID 1 e receba o `SIGTERM` enviado no `docker stop` ou pelo Kubernetes. Em shell form, o processo é filho de um shell que não repassa o sinal, o graceful shutdown não roda e o contêiner morre por `SIGKILL` ao fim do prazo.
+
+**Como o cache de camadas acelera o build de Go?** Copiando `go.mod` e `go.sum` e rodando `go mod download` antes de copiar o código. Enquanto as dependências não mudam, essa camada é reaproveitada. Com BuildKit, `--mount=type=cache` mantém também o cache de compilação entre builds.
+
+## Pratique
+
+1. Crie o `Dockerfile`, o `.dockerignore` e o `cmd/migrar` deste capítulo. Gere as três imagens e compare o tamanho com uma imagem single-stage baseada em `golang:1.25`.
+2. Rode `docker history agregador-api` e identifique cada camada. Depois coloque um `ENV SEGREDO=abc` no estágio final, gere de novo e veja o valor aparecer no histórico. Remova a linha.
+3. Suba tudo com `docker compose up --build`, crie um usuário e um feed pela API e confirme nos logs do scraper que os posts chegam. Rode `docker compose stop scraper` e verifique nos logs que o shutdown foi gracioso.
+4. Implemente a flag `-healthcheck` em `cmd/api/main.go`: com ela, o binário faz um GET em `http://127.0.0.1:$PORT/v1/healthz` com timeout de 2 segundos e sai com código 0 ou 1. Use-a num `healthcheck` do Compose.
+5. Gere a imagem da API para `linux/arm64` com `docker buildx` e o padrão `$BUILDPLATFORM` descrito acima, e confira a arquitetura com `docker image inspect`.
+
+<Quiz question="O scraper roda numa imagem scratch e toda requisição HTTPS falha com x509: certificate signed by unknown authority. Qual a causa?" options={["O cgo está desligado","A imagem não tem os certificados das autoridades certificadoras","O contêiner roda sem root","Falta o fuso horário"]} answer={1} explanation="O pacote crypto/tls procura os certificados raiz no sistema de arquivos. A scratch é vazia; a distroless static já os traz em /etc/ssl/certs." />
+
+<Quiz question="Por que o Dockerfile copia go.mod e go.sum e roda go mod download antes do COPY . ." options={["Porque o go build exige essa ordem","Para que a camada de dependências seja reaproveitada enquanto elas não mudam","Para validar a assinatura dos módulos","Para reduzir o tamanho da imagem final"]} answer={1} explanation="O cache de camadas é invalidado quando uma entrada muda. Separando as dependências, editar código não refaz o download de módulos." />
+
+<Quiz question="No compose.yaml, o que garante que a API só sobe depois das migrações?" options={["A ordem dos serviços no arquivo","depends_on com condition: service_completed_successfully no serviço migrar","restart: always na API","O healthcheck do postgres sozinho"]} answer={1} explanation="O Compose não respeita a ordem do arquivo. A condição service_completed_successfully espera o contêiner migrar terminar com código 0 antes de iniciar a API." />
+
+## Base no CodeForge
+
+- [Containers, namespaces e cgroups](/learn/sistemas-operacionais/containers-namespaces-cgroups): o que o kernel faz por baixo de um contêiner e de onde vem o limite de CPU que o Go 1.25 lê.
+- [Go: Arquitetura de projetos, camadas e injeção de dependências](/learn/carreira-go/go-arquitetura-projetos-injecao-dependencias): o layout `cmd/` que permite uma imagem por binário.
+- [Go: context, timeouts, cancelamento e graceful shutdown](/learn/carreira-go/go-context-timeouts-graceful-shutdown): o encerramento que o `SIGTERM` do Docker dispara.
+- [Integração Contínua com Go](/learn/carreira-go/go-integracao-continua-github-actions): o próximo passo, gerar e publicar as imagens automaticamente.
+- [TLS](/learn/redes/tls): por que os certificados raiz são indispensáveis no scraper.
+
+## Referências
+
+- [Docker: multi-stage builds](https://docs.docker.com/build/building/multi-stage/)
+- [Imagens distroless do Google](https://github.com/GoogleContainerTools/distroless)
+- [Pacote embed](https://pkg.go.dev/embed)
+- [goose: migrações embutidas](https://pkg.go.dev/github.com/pressly/goose/v3)
+- [Notas do Go 1.25: GOMAXPROCS ciente de contêiner](https://go.dev/doc/go1.25)

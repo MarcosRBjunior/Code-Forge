@@ -1,0 +1,450 @@
+---
+title: "Go: gRPC e Protocol Buffers"
+kind: lesson
+---
+
+REST com JSON é ótimo para navegadores e para integrações com terceiros, mas entre serviços internos ele cobra um preço que cresce com o sistema. O contrato vive num documento que pode divergir do código, cada cliente escreve à mão as structs que espelham o JSON, um campo renomeado quebra consumidores em silêncio, e o texto JSON custa CPU para serializar e bytes na rede. Quando um time de dados quer ler os posts do `agregador` a partir de um serviço em Python, e outro time quer fazer o mesmo em Java, você precisa de um contrato que gere código nas duas linguagens e que diga claramente o que é mudança compatível.
+
+gRPC resolve isso com um contrato em Protocol Buffers, do qual sai o código do servidor e dos clientes, e um transporte binário sobre HTTP/2. Neste capítulo o `agregador` ganha `proto/agregador/v1/feeds.proto` com o serviço `FeedService` (`ListarPosts` e `CriarInscricao`), gerado com `buf`, e um servidor gRPC na porta 9090 rodando no mesmo processo da API REST, reaproveitando o serviço de `internal/feeds`. A autenticação por chave de API vira um interceptor, e você testa tudo com `grpcurl`.
+
+**Você vai aprender:**
+
+- Escrever um arquivo `.proto` com mensagens, serviço e regras de evolução compatível
+- Gerar código Go com `buf generate` e validar o contrato com `buf lint` e `buf breaking`
+- Implementar o servidor, traduzir erros para códigos de status gRPC e escrever interceptors
+- Rodar gRPC e REST no mesmo processo, com health check, reflection e graceful shutdown
+- Chamar o serviço com `grpcurl` e com um cliente Go que propaga deadline e metadata
+
+## Protocol Buffers em cinco minutos
+
+Protocol Buffers (protobuf) é um formato de serialização binário com esquema. Você descreve as mensagens numa linguagem própria, e um compilador gera tipos em Go, Java, Python, TypeScript e outras. No fio, uma mensagem não carrega nomes de campos, só números e valores, o que a torna bem menor e mais rápida de decodificar que o JSON equivalente.
+
+O número de cada campo é a parte mais importante do contrato. É ele que identifica o campo no binário, não o nome. Daí saem as regras de evolução:
+
+- **Pode:** adicionar campos novos com números novos (clientes antigos ignoram o que não conhecem), renomear um campo (o binário não muda, mas o JSON gerado muda), remover um campo desde que o número seja reservado.
+- **Não pode:** mudar o número de um campo, mudar o tipo de forma incompatível, reaproveitar o número de um campo removido. Um cliente antigo leria o valor novo como se fosse o antigo, sem erro nenhum.
+
+Em proto3, todo campo tem valor padrão (zero, string vazia, lista vazia), e "não enviado" é indistinguível de "enviado com zero". Quando essa diferença importa, marque o campo como `optional`, e o Go gera um ponteiro.
+
+## O contrato do agregador
+
+```proto
+// proto/agregador/v1/feeds.proto
+syntax = "proto3";
+package agregador.v1;
+import "google/protobuf/timestamp.proto";
+option go_package = "github.com/seu-usuario/agregador/gen/agregador/v1;agregadorv1";
+
+service FeedService {
+  rpc ListarPosts(ListarPostsRequest) returns (ListarPostsResponse);
+  rpc CriarInscricao(CriarInscricaoRequest) returns (CriarInscricaoResponse);
+}
+
+message Post {
+  string id = 1;
+  string titulo = 2;
+  string url = 3;
+  string descricao = 4;
+  google.protobuf.Timestamp publicado_em = 5;
+  string feed_id = 6;
+}
+
+message Inscricao {
+  string id = 1;
+  string feed_id = 2;
+  google.protobuf.Timestamp criado_em = 3;
+}
+
+message ListarPostsRequest {
+  // Entre 1 e 100. Zero significa o padrão (20).
+  int32 limite = 1;
+}
+
+message ListarPostsResponse {
+  repeated Post posts = 1;
+}
+
+message CriarInscricaoRequest {
+  string feed_id = 1;
+}
+
+message CriarInscricaoResponse {
+  Inscricao inscricao = 1;
+}
+```
+
+Algumas convenções que o `buf lint` vai cobrar e que têm motivo:
+
+- **Pacote versionado (`agregador.v1`) numa pasta com o mesmo caminho.** Quando uma mudança incompatível for inevitável, nasce o `agregador.v2` ao lado, e os clientes migram no seu ritmo.
+- **Uma mensagem de requisição e uma de resposta por RPC**, mesmo que hoje tenham um campo só. Se `ListarPosts` recebesse um `int32` direto, acrescentar um filtro amanhã seria uma quebra de contrato; com `ListarPostsRequest`, é um campo novo.
+- **UUIDs como `string` e datas como `google.protobuf.Timestamp`.** O `Timestamp` é um dos tipos bem conhecidos (well-known types) que vêm com o protobuf, e o Go converte com `timestamppb.New(t)` e `ts.AsTime()`.
+
+## Gerando código com buf
+
+O compilador oficial é o `protoc`, mas gerenciar a versão dele e dos plugins em cada máquina é trabalhoso. O `buf` é uma ferramenta que substitui o `protoc` na prática, com lint, detecção de mudanças incompatíveis e plugins remotos.
+
+```yaml
+# buf.yaml
+version: v2
+modules:
+  - path: proto
+lint:
+  use: [STANDARD]
+breaking:
+  use: [FILE]
+```
+
+```yaml
+# buf.gen.yaml
+version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go
+    out: gen
+    opt: paths=source_relative
+  - remote: buf.build/grpc/go
+    out: gen
+    opt: paths=source_relative
+```
+
+```bash
+buf lint
+buf generate
+go get google.golang.org/grpc google.golang.org/protobuf
+go mod tidy
+```
+
+Os plugins remotos rodam nos servidores da Buf e dispensam instalar `protoc-gen-go` e `protoc-gen-go-grpc`. Se preferir tudo local (por exemplo, numa CI sem acesso à internet), instale os dois com `go install` e troque `remote:` por `local: protoc-gen-go` e `local: protoc-gen-go-grpc`. O resultado são dois arquivos em `gen/agregador/v1`: `feeds.pb.go` contém as structs das mensagens (`agregadorv1.Post`, `agregadorv1.ListarPostsRequest`...), com getters como `GetLimite()` que funcionam até em ponteiro nil. `feeds_grpc.pb.go` contém a interface `FeedServiceServer` que você implementa, a função `RegisterFeedServiceServer` e o cliente `NewFeedServiceClient`. Assim como o código do sqlc, o código gerado é commitado e nunca editado à mão; a CI do capítulo anterior ganha `buf lint` e um `buf generate` seguido de `git diff --exit-code`. Para impedir mudanças incompatíveis, `buf breaking --against '.git#branch=main'` compara o contrato com o da `main` e falha, por exemplo, se o tipo de `limite` mudar de `int32` para `string`.
+
+## O servidor
+
+O servidor gRPC é mais uma porta de entrada, como os handlers HTTP de `internal/api`. Ele não conhece SQL nem regras de negócio: traduz mensagens protobuf para chamadas do serviço de `internal/feeds` e o resultado de volta. Seguindo a regra do capítulo de arquitetura, a interface que ele precisa é declarada aqui, por quem consome:
+
+```go
+// internal/grpcapi/servidor.go
+package grpcapi
+
+import (
+	"context"
+
+	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	agregadorv1 "github.com/seu-usuario/agregador/gen/agregador/v1"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+// Feeds é o que o servidor gRPC usa do serviço de internal/feeds.
+type Feeds interface {
+	PostsDoUsuario(ctx context.Context, usuarioID uuid.UUID, limite int32) ([]database.Post, error)
+	CriarInscricao(ctx context.Context, usuarioID, feedID uuid.UUID) (database.Inscricao, error)
+}
+
+type Servidor struct {
+	agregadorv1.UnimplementedFeedServiceServer
+	feeds Feeds
+}
+
+func NovoServidor(feeds Feeds) *Servidor {
+	return &Servidor{feeds: feeds}
+}
+
+func (s *Servidor) ListarPosts(ctx context.Context, req *agregadorv1.ListarPostsRequest) (*agregadorv1.ListarPostsResponse, error) {
+	usuarioID, ok := usuarioDoContexto(ctx)
+	if !ok {
+		return nil, status.Error(codes.Unauthenticated, "não autenticado")
+	}
+	limite := req.GetLimite()
+	if limite == 0 {
+		limite = 20
+	}
+	if limite < 1 || limite > 100 {
+		return nil, status.Error(codes.InvalidArgument, "limite deve estar entre 1 e 100")
+	}
+
+	posts, err := s.feeds.PostsDoUsuario(ctx, usuarioID, limite)
+	if err != nil {
+		return nil, paraStatus(ctx, err)
+	}
+
+	resp := &agregadorv1.ListarPostsResponse{Posts: make([]*agregadorv1.Post, 0, len(posts))}
+	for _, p := range posts {
+		resp.Posts = append(resp.Posts, &agregadorv1.Post{
+			Id:          p.ID.String(),
+			Titulo:      p.Titulo,
+			Url:         p.Url,
+			Descricao:   p.Descricao.String, // sql.NullString: vazio quando NULL
+			PublicadoEm: timestamppb.New(p.PublicadoEm),
+			FeedId:      p.FeedID.String(),
+		})
+	}
+	return resp, nil
+}
+```
+
+`CriarInscricao` segue o mesmo molde: lê o usuário do context, valida o `feed_id` com `uuid.Parse` (devolvendo `codes.InvalidArgument` se falhar), chama o serviço e converte a `database.Inscricao` com `timestamppb.New(insc.CriadoEm)`. Fica como primeiro exercício.
+
+Os nomes `database.Post` e `database.Inscricao` são os tipos que o sqlc gera para as tabelas `posts` e `inscricoes` (com o `rename` do `sqlc.yaml`, porque a singularização automática do sqlc é pensada para inglês). Se o seu serviço de feeds já devolve tipos de domínio próprios, use-os na interface. O `UnimplementedFeedServiceServer` embutido por valor faz duas coisas: responde `codes.Unimplemented` para qualquer RPC que você ainda não implementou, e permite acrescentar RPCs ao `.proto` sem quebrar a compilação do servidor. O código gerado verifica, no registro, que ele foi embutido por valor e não por ponteiro.
+
+## Erros: de Go para status gRPC
+
+gRPC não tem status HTTP: cada resposta carrega um código do pacote `codes` e uma mensagem. A tradução é o equivalente gRPC do que o capítulo de erros avançados fez para REST:
+
+```go
+// internal/grpcapi/erros.go
+package grpcapi
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"log/slog"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func paraStatus(ctx context.Context, err error) error {
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, "requisição cancelada")
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, "prazo esgotado")
+	case errors.Is(err, sql.ErrNoRows):
+		return status.Error(codes.NotFound, "não encontrado")
+	case errors.As(err, &pgErr) && pgErr.Code == "23505":
+		return status.Error(codes.AlreadyExists, "inscrição já existe")
+	case errors.As(err, &pgErr) && pgErr.Code == "23503":
+		return status.Error(codes.NotFound, "feed não encontrado")
+	default:
+		slog.ErrorContext(ctx, "erro interno no gRPC", "erro", err)
+		return status.Error(codes.Internal, "erro interno")
+	}
+}
+```
+
+Se o seu `internal/feeds` já converte essas situações em erros sentinela de domínio, teste por eles aqui com `errors.Is` em vez de olhar códigos do PostgreSQL. A correspondência com HTTP ajuda a escolher: `InvalidArgument` é 400, `Unauthenticated` é 401, `PermissionDenied` é 403, `NotFound` é 404, `AlreadyExists` é 409, `Unavailable` é 503.
+
+<Callout type="warning" title="Unavailable e Internal não são a mesma coisa">
+Clientes gRPC e service meshes tratam `codes.Unavailable` como "tente de novo": é o código de falha transitória, como o banco fora do ar por um instante. `codes.Internal` sinaliza um bug, e repetir não adianta. Devolver `Unavailable` para tudo provoca tempestades de retry; devolver `Internal` para uma queda passageira impede que a retentativa automática resolva. E nunca coloque `err.Error()` cru na mensagem: ele pode vazar SQL, nomes de tabelas e detalhes internos para o cliente.
+</Callout>
+
+## Interceptors: o middleware do gRPC
+
+Um interceptor unário envolve cada chamada, exatamente como um middleware HTTP envolve um handler. A autenticação lê a metadata (o equivalente gRPC dos headers, sempre com chaves minúsculas) e reaproveita o `auth.ObterChaveAPI` do Nível 1, montando um `http.Header` a partir dela:
+
+```go
+// internal/grpcapi/auth.go
+package grpcapi
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/google/uuid"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	"github.com/seu-usuario/agregador/internal/auth"
+)
+
+// Autenticador resolve uma chave de API (em texto, como o cliente envia) para o usuário dono.
+type Autenticador interface {
+	UsuarioPorChaveAPI(ctx context.Context, chave string) (uuid.UUID, error)
+}
+
+type chaveUsuario struct{}
+
+func usuarioDoContexto(ctx context.Context) (uuid.UUID, bool) {
+	id, ok := ctx.Value(chaveUsuario{}).(uuid.UUID)
+	return id, ok
+}
+
+// InterceptorAuth exige "authorization: ApiKey <chave>" em todo método fora de publicos.
+func InterceptorAuth(a Autenticador, publicos map[string]bool) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if publicos[info.FullMethod] {
+			return handler(ctx, req)
+		}
+		md, ok := metadata.FromIncomingContext(ctx)
+		if !ok {
+			return nil, status.Error(codes.Unauthenticated, "metadata ausente")
+		}
+		chave, err := auth.ObterChaveAPI(http.Header{"Authorization": md.Get("authorization")})
+		if err != nil {
+			return nil, status.Error(codes.Unauthenticated, "chave de API ausente ou malformada")
+		}
+		usuarioID, err := a.UsuarioPorChaveAPI(ctx, chave)
+		if err != nil {
+			return nil, status.Error(codes.Unauthenticated, "chave de API inválida")
+		}
+		return handler(context.WithValue(ctx, chaveUsuario{}, usuarioID), req)
+	}
+}
+```
+
+O `Autenticador` é o mesmo código que o middleware HTTP usa para calcular o hash da chave e buscar o usuário (capítulo de segurança). Se essa lógica ainda está dentro do middleware, extraia-a para um método do serviço, e as duas portas de entrada passam a compartilhar uma única implementação. A chave de contexto é um tipo não exportado (`chaveUsuario struct{}`), o que impede colisão com valores de outros pacotes. `info.FullMethod` tem o formato `/agregador.v1.FeedService/ListarPosts`. A lista de públicos existe para o health check, que o orquestrador chama sem credenciais.
+
+## gRPC e REST no mesmo processo
+
+Os dois servidores dividem o serviço de feeds e o pool de conexões com o banco, cada um na sua porta. No `cmd/api/main.go`, ao lado do `http.Server` do capítulo de context:
+
+```go
+// cmd/api/main.go (trecho, depois de montar servicoFeeds e o http.Server)
+grpcSrv := grpc.NewServer(
+	grpc.ChainUnaryInterceptor(
+		grpcapi.InterceptorAuth(servicoFeeds, map[string]bool{
+			"/grpc.health.v1.Health/Check": true,
+		}),
+	),
+)
+agregadorv1.RegisterFeedServiceServer(grpcSrv, grpcapi.NovoServidor(servicoFeeds))
+
+saude := health.NewServer()
+healthpb.RegisterHealthServer(grpcSrv, saude)
+reflection.Register(grpcSrv)
+lis, err := net.Listen("tcp", ":"+cfg.PortaGRPC)
+if err != nil {
+	logger.Error("não foi possível abrir a porta gRPC", "erro", err)
+	os.Exit(1)
+}
+
+erros := make(chan error, 2)
+go func() { erros <- httpSrv.ListenAndServe() }()
+go func() { erros <- grpcSrv.Serve(lis) }()
+
+select {
+case <-ctx.Done(): // SIGINT ou SIGTERM, via signal.NotifyContext
+case err := <-erros:
+	logger.Error("servidor parou", "erro", err)
+}
+
+saude.Shutdown() // passa a responder NOT_SERVING
+ctxDesligar, cancelar := context.WithTimeout(context.Background(), 15*time.Second)
+defer cancelar()
+if err := httpSrv.Shutdown(ctxDesligar); err != nil {
+	logger.Error("shutdown http", "erro", err)
+}
+pararGRPC(grpcSrv, 10*time.Second)
+
+// pararGRPC espera as chamadas em andamento terminarem, mas não para sempre.
+func pararGRPC(s *grpc.Server, prazo time.Duration) {
+	feito := make(chan struct{})
+	go func() {
+		s.GracefulStop()
+		close(feito)
+	}()
+	select {
+	case <-feito:
+	case <-time.After(prazo):
+		s.Stop() // fecha as conexões; GracefulStop retorna e a goroutine termina
+	}
+}
+```
+
+Os imports novos são `google.golang.org/grpc`, `google.golang.org/grpc/health`, `healthpb "google.golang.org/grpc/health/grpc_health_v1"`, `google.golang.org/grpc/reflection`, `net`, o pacote gerado e `internal/grpcapi`. `cfg.PortaGRPC` vem de uma variável `GRPC_PORT` nova em `internal/config`, com padrão `9090`; no `compose.yaml`, publique a porta `9090:9090` no serviço `api` e acrescente `EXPOSE 9090` ao Dockerfile. O canal `erros` tem buffer 2 de propósito: depois do shutdown, os dois `Serve` retornam (`http.ErrServerClosed` e nil), e sem buffer as goroutines ficariam bloqueadas para sempre tentando enviar para um canal que ninguém mais lê. Portas separadas são o arranjo mais simples e deixam explícito, no balanceador e no firewall, qual tráfego é qual. Existem alternativas: o grpc-gateway gera uma API REST a partir do `.proto`, e o ConnectRPC (`connectrpc.com/connect`) serve gRPC, gRPC-Web e JSON com handlers `net/http` comuns.
+
+## Testando com grpcurl
+
+O `reflection.Register` permite que ferramentas descubram os serviços sem ter o `.proto` em mãos. O `grpcurl` é o `curl` do gRPC:
+
+```bash
+grpcurl -plaintext localhost:9090 list
+# agregador.v1.FeedService
+# grpc.health.v1.Health
+# grpc.reflection.v1.ServerReflection (e a v1alpha)
+
+grpcurl -plaintext -H 'authorization: ApiKey SUA_CHAVE' \
+  -d '{"limite": 3}' localhost:9090 agregador.v1.FeedService/ListarPosts
+
+grpcurl -plaintext localhost:9090 grpc.health.v1.Health/Check
+# { "status": "SERVING" }
+```
+
+No JSON de entrada e saída, os campos aparecem em lowerCamelCase (`publicadoEm`, `feedId`): é o mapeamento JSON oficial do protobuf, que aceita os dois formatos na entrada.
+
+## Um cliente Go
+
+```go
+// cmd/cliente-grpc/main.go (núcleo; imports de grpc, insecure, metadata e status)
+func listar(chave string) error {
+	conn, err := grpc.NewClient("localhost:9090", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	cliente := agregadorv1.NewFeedServiceClient(conn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "ApiKey "+chave)
+
+	resp, err := cliente.ListarPosts(ctx, &agregadorv1.ListarPostsRequest{Limite: 5})
+	if err != nil {
+		st := status.Convert(err)
+		return fmt.Errorf("ListarPosts: %s (%s)", st.Code(), st.Message())
+	}
+	for _, p := range resp.GetPosts() {
+		fmt.Printf("%s  %s\n", p.GetPublicadoEm().AsTime().Format("02/01 15:04"), p.GetTitulo())
+	}
+	return nil
+}
+```
+
+O deadline de 2 segundos não fica só no cliente: ele viaja no header `grpc-timeout`, e o `ctx` que chega no servidor já vem com esse prazo. Como as queries usam o `ctx`, uma consulta lenta é cancelada no banco quando o cliente desiste. Em REST você teria de implementar essa propagação à mão.
+
+`grpc.NewClient` não conecta na hora: a conexão é criada sob demanda e reaproveitada. Crie um cliente por processo e compartilhe, nunca um por requisição. Em produção, troque `insecure` por `credentials.NewTLS` (ou deixe o mTLS para a service mesh).
+
+<Callout type="warning" title="Sem deadline, a chamada pode esperar para sempre">
+Uma chamada gRPC sem deadline num context sem prazo espera indefinidamente se o servidor travar, segurando a goroutine e a conexão. Todo cliente deve definir um prazo, e todo servidor que chama outro serviço deve repassar o `ctx` que recebeu, para que o prazo original valha na cadeia inteira.
+</Callout>
+
+## O que esta versão ainda não faz
+
+O Nível 2 termina com o `agregador` testado, seguro, documentado, empacotado em imagens e com duas portas de entrada. Mas o scraper ainda é o do Nível 1 com context: um `WaitGroup` por rodada, sem limite por host e sem forma de agregar erros. Antes disso, o checkpoint do Nível 2 junta todas as peças num desafio; depois, o Nível 3 começa reescrevendo o scraper com worker pools, pipelines e `errgroup`.
+
+## Na entrevista
+
+**Quando escolher gRPC em vez de REST?** Para comunicação entre serviços internos, com contrato forte, código gerado em várias linguagens, baixa latência e streaming. REST com JSON continua melhor para APIs públicas, navegadores (gRPC exige gRPC-Web ou um gateway) e quando a facilidade de depurar com `curl` pesa mais.
+
+**Por que os números dos campos importam tanto em protobuf?** Porque o formato binário identifica cada campo pelo número, não pelo nome. Mudar ou reaproveitar um número faz clientes antigos lerem dados errados sem erro. Campos removidos devem ter o número reservado com `reserved`.
+
+**Como funciona autenticação no gRPC?** Credenciais vão na metadata, o equivalente aos headers HTTP, e um interceptor valida antes de chamar o handler, colocando a identidade no context. A segurança do transporte vem de TLS ou mTLS, configurado no servidor e no cliente.
+
+**O que acontece com o deadline do cliente no servidor?** Ele é propagado no header `grpc-timeout` e vira o prazo do `ctx` no servidor. Se o servidor repassa esse `ctx` para o banco e para outros serviços, toda a cadeia respeita o prazo original e para de trabalhar quando o cliente desistiu.
+
+**Para que serve embutir `UnimplementedFeedServiceServer`?** Para compatibilidade futura: RPCs novos adicionados ao `.proto` passam a responder `Unimplemented` em vez de quebrar a compilação do servidor, que pode implementá-los depois.
+
+## Pratique
+
+1. Crie o `.proto`, o `buf.yaml` e o `buf.gen.yaml`, rode `buf lint` e `buf generate` e implemente o servidor. Chame os dois RPCs pelo `grpcurl` com uma chave válida e uma inválida.
+2. Escreva um teste de `internal/grpcapi` sem rede, com `google.golang.org/grpc/test/bufconn`: abra `bufconn.Listen(1 << 20)`, sirva o `grpc.Server` nele e crie o cliente com `grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(...))`, usando um `Feeds` falso.
+3. Acrescente um interceptor de log que registra método, código de status e duração com `slog`, encadeado antes do de autenticação com `grpc.ChainUnaryInterceptor`.
+4. Mude o tipo de `limite` para `int64` e rode `buf breaking --against '.git#branch=main'`. Depois desfaça e adicione um campo `optional string feed_id = 2` em `ListarPostsRequest` para filtrar por feed; confirme que o `buf breaking` aceita.
+
+<Quiz question="Você removeu o campo descricao (número 4) da mensagem Post. O que deve fazer no .proto?" options={["Nada, o número fica livre para o próximo campo","Declarar reserved 4 e reserved 'descricao' para impedir reutilização","Renumerar os campos seguintes","Criar o pacote agregador.v2"]} answer={1} explanation="Reaproveitar o número 4 faria clientes antigos interpretarem o campo novo como descricao. reserved impede que o compilador aceite esse número de novo." />
+
+<Quiz question="Um interceptor de autenticação bloqueia o health check do Kubernetes. Qual a correção adequada?" options={["Desligar o interceptor em produção","Liberar o método /grpc.health.v1.Health/Check na lista de métodos públicos","Mover o health check para a API REST e remover o do gRPC","Enviar a chave de API na probe"]} answer={1} explanation="Interceptors unários envolvem todos os serviços registrados, inclusive o de health. A lista de públicos por FullMethod deixa só o Check sem credencial." />
+
+<Quiz question="Qual código gRPC indica uma falha transitória que o cliente pode tentar de novo?" options={["codes.Internal","codes.InvalidArgument","codes.NotFound","codes.Unavailable"]} answer={3} explanation="Unavailable sinaliza indisponibilidade temporária e é o código que políticas de retry tratam como repetível. Internal indica bug, e InvalidArgument ou NotFound não mudam com a repetição." />
+
+## Base no CodeForge
+
+- [HTTP/2](/learn/redes/http-2): multiplexação e frames binários, o transporte do gRPC.
+- [Go: Documentando a API com OpenAPI](/learn/carreira-go/go-documentando-apis-openapi): o mesmo princípio de contrato primeiro, agora para REST.
+- [Go: Arquitetura de projetos, camadas e injeção de dependências](/learn/carreira-go/go-arquitetura-projetos-injecao-dependencias): por que o servidor gRPC é só mais uma porta de entrada para `internal/feeds`.
+- [Interface segregation](/learn/lld/isp): a interface `Feeds` pequena, declarada por quem consome.
+- [API Gateway](/learn/system-design/api-gateway): onde gRPC interno e REST público costumam se encontrar.
+
+## Referências
+
+- [gRPC em Go: início rápido](https://grpc.io/docs/languages/go/quickstart/)
+- [Protocol Buffers: guia da linguagem proto3](https://protobuf.dev/programming-guides/proto3/)
+- [Buf: configuração e geração de código](https://buf.build/docs/)
+- [Pacote google.golang.org/grpc](https://pkg.go.dev/google.golang.org/grpc)
+- [Códigos de status do gRPC](https://grpc.io/docs/guides/status-codes/)

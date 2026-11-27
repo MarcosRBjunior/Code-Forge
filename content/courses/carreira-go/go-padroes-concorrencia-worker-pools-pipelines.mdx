@@ -1,0 +1,450 @@
+---
+title: "Go: Padrões de concorrência com worker pools, pipelines e errgroup"
+kind: lesson
+---
+
+Lançar goroutines é fácil; o difícil é controlar quantas existem, o que acontece quando uma falha e garantir que todas terminam. O scraper do Nível 1 resolve o caso feliz: busca um lote de feeds, abre uma goroutine por feed e espera com um `WaitGroup`. Com dez feeds funciona. Com dez mil, ele abre milhares de conexões de uma vez, martela o mesmo servidor quando cem feeds são do mesmo domínio, espera o feed mais lento de cada lote para começar o próximo, e não tem como dizer "pare tudo" sem deixar goroutines penduradas.
+
+No primeiro capítulo do Nível 3 o pacote `internal/scraper` é reescrito com os padrões que a comunidade Go consolidou: `errgroup` com `SetLimit` para concorrência limitada, um pipeline buscar, parsear e salvar ligado por channels, fan-out e fan-in, um semáforo por host e testes que provam que nenhuma goroutine vaza. O `cmd/scraper` passa a chamar `Scraper.Executar(ctx, intervalo)`, que para de forma limpa quando o context é cancelado.
+
+**Você vai aprender:**
+
+- Limitar concorrência com `errgroup.SetLimit` e entender quando usar `errgroup.WithContext`
+- Montar um pipeline com estágios ligados por channels, fan-out e fan-in
+- Escrever um estágio genérico que fecha o próprio channel e respeita cancelamento
+- Implementar um semáforo por host para não sobrecarregar um mesmo servidor
+- Encontrar e evitar vazamento de goroutines, e testá-lo com `goleak`
+
+## O que há de errado com uma goroutine por feed
+
+```go
+// versão do Nível 1 (simplificada)
+var wg sync.WaitGroup
+for _, feed := range feeds {
+	wg.Go(func() { buscarFeed(ctx, db, feed) })
+}
+wg.Wait()
+```
+
+Quatro problemas se escondem aí:
+
+1. **Concorrência sem teto.** O limite vem do tamanho do lote, um parâmetro de banco disfarçado de parâmetro de concorrência. Aumentar o lote para dar conta de mais feeds também aumenta as conexões simultâneas.
+2. **Lote em degraus.** O próximo lote só começa quando o mais lento deste termina. Um feed que demora os 10 segundos do timeout segura todos os outros workers parados.
+3. **Erros sem destino.** Cada goroutine loga e some. Não há como a rodada dizer "o banco caiu, desista".
+4. **Sem pressão de volta (backpressure).** Baixar é lento e salvar é rápido, ou o contrário; tudo acontece dentro da mesma goroutine, e não dá para dimensionar as etapas de forma independente.
+
+## errgroup: WaitGroup com erro e limite
+
+O pacote `golang.org/x/sync/errgroup` (mantido pelo time do Go, fora da biblioteca padrão) junta três coisas: espera como um `WaitGroup`, guarda o primeiro erro e, com `SetLimit`, limita quantas goroutines rodam ao mesmo tempo. Instale com `go get golang.org/x/sync`.
+
+```go
+// internal/scraper/scraper.go (primeira versão da rodada)
+func (s *Scraper) rodadaSimples(ctx context.Context) error {
+	feeds, err := s.armazem.ProximosFeedsParaBuscar(ctx, int32(s.concorrencia*4))
+	if err != nil {
+		return fmt.Errorf("buscando próximos feeds: %w", err)
+	}
+
+	var g errgroup.Group
+	g.SetLimit(s.concorrencia)
+	for _, feed := range feeds {
+		g.Go(func() error {
+			if err := s.processar(ctx, feed); err != nil {
+				s.log.Warn("feed falhou", "feed", feed.Url, "erro", err)
+			}
+			return nil // um feed quebrado não deve derrubar a rodada
+		})
+	}
+	return g.Wait()
+}
+```
+
+O `processar` é o antigo `buscarFeed` (baixar, parsear e salvar um feed). Com o limite, `g.Go` **bloqueia** quando já há `concorrencia` goroutines rodando, e só volta quando uma termina. É o worker pool mais curto possível: em vez de N workers lendo de um channel de tarefas, o laço só consegue disparar uma tarefa nova quando há vaga. Repare que a variável `feed` é capturada com segurança pela closure porque, desde o Go 1.22, cada iteração do `for` tem a própria variável.
+
+A escolha mais importante aqui é usar `errgroup.Group` puro e não `errgroup.WithContext`. `WithContext` devolve um context derivado que é **cancelado no primeiro erro** de qualquer goroutine. Isso é exatamente o que você quer quando as tarefas formam um todo (baixar as cinco partes de um arquivo: se uma falha, as outras são inúteis) e exatamente o que você não quer no scraper, em que cada feed é independente e um 404 num blog não deve cancelar os outros 399 downloads.
+
+<Callout type="warning" title="O context do WithContext morre depois do Wait">
+`g, ctx := errgroup.WithContext(ctx)` sombreia o `ctx` original, e o context derivado é cancelado quando `Wait` retorna, mesmo sem erro. Código que usa esse `ctx` depois do `Wait` (para salvar um resumo da rodada, por exemplo) falha com `context canceled` sem motivo aparente. Se precisar do context original depois, dê outro nome ao derivado: `g, gctx := errgroup.WithContext(ctx)`.
+</Callout>
+
+## Pipeline: buscar, parsear, salvar
+
+A versão com `errgroup` limita a concorrência, mas ainda faz download, parse e gravação em sequência dentro de cada goroutine. Num pipeline, cada etapa é um estágio com seu próprio número de goroutines, ligado ao seguinte por um channel:
+
+```text
+feeds ──► [baixar ×concorrencia] ──► [parsear ×GOMAXPROCS] ──► [salvar ×1]
+ origem      fan-out (rede, I/O)         fan-out (CPU)            fan-in
+```
+
+Cada estágio é dimensionado pelo recurso que consome. Baixar espera a rede, então vale ter dezenas de goroutines. Parsear XML gasta CPU, então mais goroutines que núcleos não ajuda. Salvar usa conexões do pool do banco, e um único gravador evita disputar o pool com a API. Os channels sem buffer entre os estágios dão o backpressure: se o gravador atrasa, os parsers bloqueiam ao enviar, e os downloaders também, sem acumular memória. Três regras mantêm um pipeline correto, e todas aparecem no estágio genérico abaixo:
+
+- **Quem envia fecha.** Só o estágio que escreve num channel o fecha, e só depois que todas as suas goroutines terminaram.
+- **Todo envio tem saída de emergência.** Um `select` com `ctx.Done()` em cada envio garante que nenhuma goroutine fica bloqueada para sempre se o estágio seguinte parou.
+- **O consumidor drena até o fim.** Quem lê usa `for range` até o channel fechar.
+
+```go
+// internal/scraper/pipeline.go
+package scraper
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+
+	"golang.org/x/sync/errgroup"
+)
+
+// estagio inicia n goroutines que aplicam f a cada item de entrada e enviam
+// os resultados aceitos para o channel devolvido, fechado quando todas terminam.
+func estagio[E, S any](ctx context.Context, g *errgroup.Group, n int, entrada <-chan E, f func(context.Context, E) (S, bool)) <-chan S {
+	saida := make(chan S)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			for e := range entrada {
+				s, ok := f(ctx, e)
+				if !ok {
+					continue
+				}
+				select {
+				case saida <- s:
+				case <-ctx.Done():
+					return
+				}
+			}
+		})
+	}
+	g.Go(func() error {
+		wg.Wait()
+		close(saida)
+		return nil
+	})
+	return saida
+}
+
+// tolerante converte uma etapa que devolve erro numa que registra a falha e segue.
+func tolerante[E, S any](log *slog.Logger, etapa string, f func(context.Context, E) (S, error)) func(context.Context, E) (S, bool) {
+	return func(ctx context.Context, e E) (S, bool) {
+		s, err := f(ctx, e)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Warn("etapa falhou", "etapa", etapa, "erro", err)
+			}
+			return s, false
+		}
+		return s, true
+	}
+}
+```
+
+O `estagio` é fan-out (n goroutines lendo do mesmo channel, cada item vai para exatamente uma) e fan-in (todas escrevendo no mesmo `saida`). O `sync.WaitGroup.Go`, novo no Go 1.25, faz o `Add(1)` e o `Done()` por você. A goroutine que espera e fecha é registrada no `errgroup` recebido, e por isso o `g.Wait()` de quem montou o pipeline só retorna quando todos os estágios fecharam. Agora a rodada vira a montagem do pipeline:
+
+```go
+// internal/scraper/scraper.go
+type download struct {
+	feed  database.Feed
+	corpo []byte
+}
+
+type lote struct {
+	feed  database.Feed
+	posts []database.CriarPostParams
+}
+
+func (s *Scraper) Rodada(ctx context.Context) error {
+	feeds, err := s.armazem.ProximosFeedsParaBuscar(ctx, int32(s.concorrencia*4))
+	if err != nil {
+		return fmt.Errorf("buscando próximos feeds: %w", err)
+	}
+	g, ctx := errgroup.WithContext(ctx)
+	origem := make(chan database.Feed)
+	g.Go(func() error {
+		defer close(origem)
+		for _, f := range feeds {
+			select {
+			case origem <- f:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+
+	baixados := estagio(ctx, g, s.concorrencia, origem, tolerante(s.log, "baixar", s.baixar))
+	lotes := estagio(ctx, g, runtime.GOMAXPROCS(0), baixados, tolerante(s.log, "parsear", s.parsear))
+	g.Go(func() error {
+		for l := range lotes {
+			novos, err := s.armazem.SalvarPosts(ctx, l.posts)
+			if err != nil {
+				return fmt.Errorf("salvando posts de %s: %w", l.feed.Url, err)
+			}
+			s.log.Info("feed processado", "feed", l.feed.Url, "posts_novos", novos)
+		}
+		return nil
+	})
+	return g.Wait()
+}
+
+func (s *Scraper) parsear(_ context.Context, d download) (lote, error) {
+	r, err := rss.Parsear(d.corpo)
+	if err != nil {
+		return lote{}, fmt.Errorf("%s: %w", d.feed.Url, err)
+	}
+	return lote{feed: d.feed, posts: paraPosts(d.feed, r)}, nil
+}
+```
+
+Aqui `errgroup.WithContext` é a escolha certa, e a diferença em relação à versão simples é intencional. Erros de um feed (download, XML inválido) são absorvidos pelo `tolerante`. O único erro que chega ao grupo é o de gravação, que significa banco indisponível; nesse caso, cancelar o context derivado faz os downloaders e parsers pararem em vez de baixar posts que não teriam onde ser salvos. `rss.Parsear` é o `parsearRSS` do capítulo de testes, exportado quando foi para `internal/rss`, e `paraPosts` é a conversão de cada item em `database.CriarPostParams` (data de publicação e descrição nula) que você já tem. O `SalvarPosts` é um método novo da interface que o scraper consome. Por enquanto ele faz o que o Nível 1 fazia, um `CriarPost` por item ignorando a violação de unicidade; no próximo capítulo ele passa a gravar posts e eventos numa transação.
+
+```go
+// internal/scraper/armazem.go
+package scraper
+
+import (
+	"context"
+	"errors"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+// Armazem é o que o scraper precisa do banco.
+type Armazem interface {
+	ProximosFeedsParaBuscar(ctx context.Context, limite int32) ([]database.Feed, error)
+	MarcarFeedBuscado(ctx context.Context, id uuid.UUID) (database.Feed, error)
+	SalvarPosts(ctx context.Context, posts []database.CriarPostParams) (int, error)
+}
+
+// ArmazemPG implementa Armazem sobre as queries do sqlc.
+type ArmazemPG struct {
+	database.Querier
+}
+
+func (a ArmazemPG) SalvarPosts(ctx context.Context, posts []database.CriarPostParams) (int, error) {
+	novos := 0
+	for _, p := range posts {
+		_, err := a.CriarPost(ctx, p)
+		var pgErr *pgconn.PgError
+		switch {
+		case err == nil:
+			novos++
+		case errors.As(err, &pgErr) && pgErr.Code == "23505":
+			// post já existe: duplicata esperada, não é erro
+		default:
+			return novos, err
+		}
+	}
+	return novos, nil
+}
+```
+
+Embutir `database.Querier` promove `ProximosFeedsParaBuscar` e `MarcarFeedBuscado` direto das queries geradas; só o método novo é escrito à mão. O `Scraper` recebe tudo pelo construtor:
+
+```go
+// internal/scraper/scraper.go
+type Scraper struct {
+	armazem      Armazem
+	cliente      *http.Client
+	concorrencia int
+	porHost      *limitePorHost
+	log          *slog.Logger
+}
+
+func Novo(a Armazem, cliente *http.Client, concorrencia, porHost int, log *slog.Logger) *Scraper {
+	return &Scraper{armazem: a, cliente: cliente, concorrencia: concorrencia, porHost: novoLimitePorHost(porHost), log: log}
+}
+```
+
+## Semáforo por host
+
+Limitar a concorrência total não impede que 30 dos 30 downloaders estejam no mesmo domínio, o que para o dono do site parece um ataque e costuma terminar em bloqueio do seu IP. Um semáforo é um channel com buffer usado como contador: enviar ocupa uma vaga, receber libera.
+
+```go
+// internal/scraper/limite.go (imports: context, sync)
+package scraper
+
+type limitePorHost struct {
+	mu      sync.Mutex
+	n       int
+	porHost map[string]chan struct{}
+}
+
+func novoLimitePorHost(n int) *limitePorHost {
+	return &limitePorHost{n: n, porHost: make(map[string]chan struct{})}
+}
+
+// adquirir espera uma vaga para o host e devolve a função que a libera.
+func (l *limitePorHost) adquirir(ctx context.Context, host string) (func(), error) {
+	l.mu.Lock()
+	sem, ok := l.porHost[host]
+	if !ok {
+		sem = make(chan struct{}, l.n)
+		l.porHost[host] = sem
+	}
+	l.mu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+```
+
+O mutex protege só o map; a espera pela vaga acontece fora dele, senão um host lento travaria a aquisição de todos os outros. Para pesos diferentes por tarefa (uma tarefa que ocupa três vagas), use `golang.org/x/sync/semaphore`, cujo `Weighted.Acquire(ctx, n)` também respeita cancelamento.
+
+```go
+// internal/scraper/scraper.go
+func (s *Scraper) baixar(ctx context.Context, feed database.Feed) (download, error) {
+	u, err := url.Parse(feed.Url)
+	if err != nil {
+		return download{}, fmt.Errorf("url inválida %q: %w", feed.Url, err)
+	}
+	liberar, err := s.porHost.adquirir(ctx, u.Hostname())
+	if err != nil {
+		return download{}, err
+	}
+	defer liberar()
+
+	if _, err := s.armazem.MarcarFeedBuscado(ctx, feed.ID); err != nil {
+		return download{}, fmt.Errorf("marcando %s: %w", feed.Url, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feed.Url, nil)
+	if err != nil {
+		return download{}, err
+	}
+	resp, err := s.cliente.Do(req) // o cliente com proteção contra SSRF do capítulo de segurança
+	if err != nil {
+		return download{}, fmt.Errorf("%s: %w", feed.Url, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return download{}, fmt.Errorf("%s: status %d", feed.Url, resp.StatusCode)
+	}
+	corpo, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20)) // no máximo 5 MB por feed
+	if err != nil {
+		return download{}, fmt.Errorf("%s: %w", feed.Url, err)
+	}
+	return download{feed: feed, corpo: corpo}, nil
+}
+```
+
+## Vazamento de goroutines
+
+Uma goroutine vaza quando fica bloqueada para sempre: esperando um channel que ninguém vai escrever, ou tentando enviar para um que ninguém vai ler. Ela nunca é coletada pelo garbage collector, segura a memória que referencia e, num servidor que vive semanas, vira um crescimento lento até o processo morrer por falta de memória. O caso clássico:
+
+```go
+// ERRADO: as goroutines que perderam a corrida ficam bloqueadas para sempre
+func maisRapido(ctx context.Context, urls []string) string {
+	ch := make(chan string)
+	for _, u := range urls {
+		go func() { ch <- baixarTitulo(ctx, u) }()
+	}
+	return <-ch // lê um; os outros envios nunca terminam
+}
+```
+
+Duas correções possíveis: um channel com buffer `len(urls)`, para que todo envio complete mesmo sem leitor, ou um `select` com `ctx.Done()` no envio e um `cancel()` assim que o primeiro chega. A regra geral é que, para toda goroutine que você inicia, você precisa saber **como ela termina**. Num processo vivo, `runtime.NumGoroutine()` numa métrica mostra a tendência, e o profile de goroutines do capítulo de desempenho aponta a linha onde elas estão paradas.
+
+## Testando que nada vaza
+
+O `go.uber.org/goleak` verifica, ao fim do teste, se sobrou alguma goroutine além das que já existiam:
+
+```go
+// internal/scraper/scraper_test.go
+func TestRodadaCanceladaNaoVazaGoroutines(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(200 * time.Millisecond):
+			w.Write(rssExemplo) //nolint:errcheck // falha de escrita não importa no teste
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	armazem := &armazemFalso{feeds: feedsApontandoPara(srv.URL, 50)}
+	s := Novo(armazem, srv.Client(), 8, 2, slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := s.Rodada(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("esperava DeadlineExceeded, veio %v", err)
+	}
+}
+```
+
+O teste cancela a rodada no meio: 50 feeds, todos do mesmo host (limite 2), servidor que demora 200 ms. Se algum estágio enviasse sem `select` ou se o semáforo esperasse sem olhar o context, sobrariam goroutines, e o `goleak` falharia mostrando a pilha de cada uma. O `armazemFalso` implementa a interface `Armazem` com uma lista de feeds em memória; `feedsApontandoPara` gera feeds com URLs como `srv.URL + "/feed/7"`. Para verificar o pacote inteiro, use `goleak.VerifyTestMain(m)` num `TestMain`.
+
+<Callout type="note" title="Tempo falso com testing/synctest">
+Testes com `time.Sleep` e timeouts reais ficam lentos e instáveis. No Go 1.25, o pacote `testing/synctest` saiu de experimental: dentro de `synctest.Test`, o relógio é virtual e avança instantaneamente quando todas as goroutines da bolha estão bloqueadas, e `synctest.Wait` espera que elas fiquem paradas. Ele serve bem para testar o ticker do `Executar` sem esperar minutos de verdade.
+</Callout>
+
+## O laço do scraper
+
+```go
+// internal/scraper/scraper.go
+func (s *Scraper) Executar(ctx context.Context, intervalo time.Duration) {
+	ticker := time.NewTicker(intervalo)
+	defer ticker.Stop()
+	for {
+		if err := s.Rodada(ctx); err != nil && ctx.Err() == nil {
+			s.log.Error("rodada falhou", "erro", err)
+		}
+		select {
+		case <-ctx.Done():
+			s.log.Info("scraper encerrado")
+			return
+		case <-ticker.C:
+		}
+	}
+}
+```
+
+A rodada roda na hora e depois a cada tick. Se uma rodada demora mais que o intervalo, o ticker descarta os ticks perdidos (o channel tem buffer 1), e a rodada seguinte começa logo, sem acumular uma fila de rodadas. O `cmd/scraper/main.go` monta `ArmazemPG`, o cliente HTTP e chama `s.Executar(ctx, cfg.IntervaloScraper)` com o context do `signal.NotifyContext`.
+
+## O que esta versão ainda não faz
+
+Os posts novos chegam ao banco mais rápido e com mais educação com os servidores, mas ninguém fica sabendo. Se o `agregador` quiser avisar os inscritos de um feed, a tentação é chamar um serviço de notificação logo depois do `SalvarPosts`, e isso cria o problema da escrita dupla: e se o post for salvo e a chamada falhar? O próximo capítulo resolve com Kafka e o padrão outbox.
+
+## Na entrevista
+
+**Qual a diferença entre `errgroup.Group` e `errgroup.WithContext`?** Os dois esperam goroutines e guardam o primeiro erro. `WithContext` também devolve um context que é cancelado no primeiro erro, para que as demais tarefas parem. Use-o quando as tarefas formam um todo; para tarefas independentes, use o grupo puro e trate cada erro localmente.
+
+**Como você limita a concorrência em Go?** Com `errgroup.SetLimit`, com um worker pool de N goroutines lendo de um channel de tarefas, ou com um semáforo (channel com buffer ou `x/sync/semaphore`). Os três dão backpressure: novas tarefas esperam até haver vaga.
+
+**Quem deve fechar um channel?** Quem escreve nele, e só depois que todas as goroutines escritoras terminaram. Fechar do lado do leitor causa panic no próximo envio; fechar com escritores ativos, também. Com vários escritores, uma goroutine extra espera o `WaitGroup` e fecha.
+
+**O que é vazamento de goroutine e como se evita?** É uma goroutine bloqueada para sempre num channel, lock ou chamada sem timeout. Evita-se garantindo um caminho de saída para toda goroutine, em geral um `select` com `ctx.Done()`, e testando com `goleak`.
+
+**Por que estágios diferentes do pipeline têm números diferentes de goroutines?** Porque consomem recursos diferentes. Etapas de I/O passam a maior parte do tempo esperando e se beneficiam de muitas goroutines; etapas de CPU não ganham com mais goroutines que núcleos; etapas que usam o banco devem respeitar o tamanho do pool.
+
+## Pratique
+
+1. Implemente a versão `rodadaSimples` com `errgroup.SetLimit` e meça, com 200 feeds de um servidor `httptest` com latência aleatória, quanto tempo leva comparada à versão do Nível 1 com lotes.
+2. Monte o pipeline completo deste capítulo e escreva o teste com `goleak`. Depois remova o `select` do envio em `estagio` e veja o teste falhar, apontando a linha.
+3. Adicione métricas simples ao fim da rodada com `slog`: feeds baixados, falhas por etapa e duração total. Use `sync/atomic` (`atomic.Int64`) para contar dentro dos estágios.
+4. Troque o `limitePorHost` por `golang.org/x/sync/semaphore` e resolva o crescimento sem limite do map: remova a entrada de um host quando nenhuma vaga estiver ocupada.
+5. Teste `Executar` com `testing/synctest`: com um `armazemFalso` que conta rodadas, avance o relógio virtual em três intervalos e verifique que houve quatro rodadas.
+
+<Quiz question="Num errgroup com SetLimit(5), o que acontece ao chamar g.Go pela sexta vez enquanto as cinco primeiras ainda rodam?" options={["Retorna um erro de limite","A chamada bloqueia até uma das goroutines terminar","A goroutine é enfileirada e g.Go retorna na hora","Gera panic"]} answer={1} explanation="SetLimit transforma g.Go numa chamada que espera vaga. Para não bloquear, existe g.TryGo, que devolve false quando o limite foi atingido." />
+
+<Quiz question="Por que o scraper usa errgroup.Group puro na versão simples, e não errgroup.WithContext?" options={["Porque WithContext não aceita SetLimit","Porque cada feed é independente e o primeiro erro cancelaria todos os downloads","Porque WithContext é mais lento","Porque o Group puro captura panics"]} answer={1} explanation="WithContext cancela o context derivado no primeiro erro. Num scraper, um feed fora do ar não deve interromper os demais." />
+
+<Quiz question="Qual destas goroutines vaza?" options={["Uma que envia num channel com buffer suficiente para todos os envios","Uma que faz select entre enviar e ctx.Done, com o context cancelado","Uma que envia num channel sem buffer que ninguém mais vai ler","Uma que lê com for range de um channel que será fechado"]} answer={2} explanation="Sem leitor e sem buffer, o envio bloqueia para sempre. As demais têm caminho de saída: o buffer, o ctx.Done ou o fechamento do channel." />
+
+## Base no CodeForge
+
+- [Go: Scraper concorrente de feeds RSS](/learn/carreira-go/go-scraper-concorrente-rss): a versão com `WaitGroup` que este capítulo reescreve.
+- [Thread pools](/learn/concorrencia/thread-pools): o worker pool como ideia geral, além de Go.
+- [Semáforos](/learn/concorrencia/semaforos): o contador que limita acessos simultâneos.
+- [Produtor e consumidor](/learn/concorrencia/produtor-consumidor): o padrão por trás de cada par de estágios do pipeline.
+- [Web crawler concorrente](/learn/concorrencia/web-crawler-concorrente): um problema irmão, com limite por domínio.
+
+## Referências
+
+- [Go Concurrency Patterns: Pipelines and cancellation](https://go.dev/blog/pipelines)
+- [Pacote errgroup](https://pkg.go.dev/golang.org/x/sync/errgroup)
+- [Pacote testing/synctest](https://pkg.go.dev/testing/synctest)
+- [goleak](https://pkg.go.dev/go.uber.org/goleak)

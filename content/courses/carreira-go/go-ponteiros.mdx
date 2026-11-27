@@ -1,0 +1,330 @@
+---
+title: "Go: Ponteiros"
+kind: lesson
+---
+
+Em Go, quase tudo é passado por valor: ao chamar uma função com uma struct, ela recebe uma cópia, e o que a função altera fica na cópia. Isso evita uma classe inteira de bugs (ninguém muda seus dados pelas costas), mas cria outra: o método que deveria registrar um seguidor roda, não dá erro e não muda nada. Entender quando um valor é copiado e quando é compartilhado é o que separa código Go que funciona por acaso de código que você consegue prever.
+
+Até aqui, `Feed` sempre foi manipulado por valor, e o campo `Seguidores` nunca mudou de verdade. Neste capítulo o `agregador` ganha os métodos `func (f *Feed) Seguir()` e `DeixarDeSeguir`, um catálogo de feeds que guarda ponteiros num map para que as alterações persistam, e os comandos `seguir` e `deixar` no prompt. No caminho aparecem as três falhas clássicas com ponteiros: desreferenciar nil, o ponteiro "velho" depois de um `append` e a interface que não é nil mesmo guardando um ponteiro nil.
+
+**Você vai aprender:**
+
+- O que é um endereço de memória e como `&`, `*` e o tipo `*T` se relacionam
+- Por que desreferenciar um ponteiro nil causa panic e como se proteger
+- Quando usar receiver de ponteiro e o que muda no conjunto de métodos de um tipo
+- Como alterar elementos de slices e maps sem cair em cópias silenciosas
+- Quando um ponteiro vale a pena (alteração, tamanho, ausência de valor) e quando é só complicação
+
+## Valores são copiados
+
+Comece pelo sintoma:
+
+```go
+// exemplos/copia.go
+func seguir(f Feed) {
+	f.Seguidores++ // altera a cópia local
+}
+
+func main() {
+	feed := Feed{Nome: "Go Blog", URL: "https://go.dev/blog/feed.atom"}
+	seguir(feed)
+	fmt.Println(feed.Seguidores) // 0
+}
+```
+
+`seguir` recebeu uma cópia de `feed`, incrementou a cópia e a descartou ao retornar. Para alterar o original, a função precisa saber **onde** ele está.
+
+## Endereços, `&` e `*`
+
+Cada variável ocupa um lugar na memória, identificado por um endereço. Um **ponteiro** é um valor que guarda um endereço. Três notações, que confundem no começo porque o `*` aparece em dois papéis:
+
+- `&x` obtém o endereço de `x`. Se `x` é `int`, `&x` é do tipo `*int` ("ponteiro para int").
+- `*T` num **tipo** significa "ponteiro para T": `var p *int`.
+- `*p` numa **expressão** desreferencia: é o valor guardado no endereço para onde `p` aponta, e pode ser lido ou atribuído.
+
+```go
+// exemplos/ponteiros.go
+x := 50
+p := &x          // p guarda o endereço de x; tipo *int
+fmt.Println(p)   // algo como 0xc000012345 (o endereço, em hexadecimal)
+fmt.Println(*p)  // 50
+*p = 100         // escreve no endereço: altera x
+fmt.Println(x)   // 100
+
+y := x           // y é uma cópia; não tem relação com p
+y++
+fmt.Println(x, y) // 100 101
+```
+
+Se você imprimir um ponteiro esperando o valor e vir `0xc000...`, faltou desreferenciar (ou sobrou um `&`). O valor zero de um ponteiro é `nil`, que não aponta para nada. `new(T)` aloca um `T` com valor zero e devolve `*T`, mas na prática `&Feed{...}` é bem mais comum.
+
+Go não tem aritmética de ponteiros (não existe `p + 1`) e tem coletor de lixo, então ponteiros em Go são muito mais seguros que em C. Devolver o endereço de uma variável local é permitido e correto: o compilador percebe que a variável precisa sobreviver à função (análise de escape) e a aloca no heap.
+
+Com isso, a função que altera o feed recebe um ponteiro:
+
+```go
+// exemplos/copia.go
+func seguir(f *Feed) {
+	f.Seguidores++ // Go desreferencia sozinho: o mesmo que (*f).Seguidores++
+}
+
+func main() {
+	feed := Feed{Nome: "Go Blog", URL: "https://go.dev/blog/feed.atom"}
+	seguir(&feed)
+	fmt.Println(feed.Seguidores) // 1
+}
+```
+
+Para acessar campos através de um ponteiro para struct, você escreve `f.Seguidores`, e o compilador insere a desreferência.
+
+## nil e o panic mais famoso
+
+Desreferenciar um ponteiro nil derruba o programa:
+
+```text
+panic: runtime error: invalid memory address or nil pointer dereference
+[signal SIGSEGV: segmentation violation ...]
+```
+
+Toda função que recebe um ponteiro e não pode garantir que ele é válido deve verificar antes de usar:
+
+```go
+// posts.go
+// limparTitulo junta espaços e quebras de linha repetidos do título, no lugar.
+func limparTitulo(titulo *string) {
+	if titulo == nil {
+		return
+	}
+	*titulo = strings.Join(strings.Fields(*titulo), " ")
+}
+```
+
+Repare que aqui o ponteiro é só didático: para uma `string`, a forma idiomática é devolver o valor novo, `func limparTitulo(t string) string`. Ponteiro como parâmetro de saída para tipos pequenos deixa o código mais difícil de ler e cria um caso de nil que não precisaria existir.
+
+<Callout type="warning" title="Nil pointer dereference">
+A causa mais comum não é um `nil` explícito, e sim um ponteiro que ficou com o valor zero: um campo `*Feed` de struct que ninguém preencheu, um `map[string]*Feed` consultado com uma chave inexistente (devolve nil), ou uma função que devolve `(*Feed, error)` e cujo erro foi ignorado. Trate o erro antes de usar o ponteiro, use a forma `v, ok := m[k]` e, em structs, inicialize os campos ponteiro no construtor.
+</Callout>
+
+## Receivers de ponteiro
+
+Métodos seguem a mesma regra das funções: com receiver de valor (`func (f Feed)`), o método trabalha numa cópia; com **receiver de ponteiro** (`func (f *Feed)`), trabalha no original. O `Seguir` do capítulo de structs, que tinha receiver de valor e por isso não fazia nada, agora é corrigido, e ganha um par:
+
+```go
+// feed.go
+// Seguir registra mais um seguidor no feed.
+func (f *Feed) Seguir() {
+	f.Seguidores++
+}
+
+// DeixarDeSeguir remove um seguidor; falha se o feed já não tem nenhum.
+func (f *Feed) DeixarDeSeguir() error {
+	if f.Seguidores == 0 {
+		return errors.New("o feed não tem seguidores")
+	}
+	f.Seguidores--
+	return nil
+}
+```
+
+Na chamada, você não precisa escrever `&`. Se a variável é endereçável (uma variável local, um campo, um elemento de slice), Go converte sozinho:
+
+```go
+// main.go (trecho)
+feed := Feed{Nome: "Go Blog", URL: "https://go.dev/blog/feed.atom"}
+feed.Seguir()                // o compilador faz (&feed).Seguir()
+feed.Seguir()
+fmt.Println(feed.Seguidores) // 2
+fmt.Println(feed.Resumo())   // Resumo continua com receiver de valor
+```
+
+Receiver de ponteiro é a escolha mais comum em Go: use quando o método altera o receptor, quando a struct é grande (copiá-la a cada chamada custa) ou quando ela contém algo que não deve ser copiado, como um `sync.Mutex`. A recomendação geral é não misturar: se um método do tipo precisa de ponteiro, faça todos com ponteiro. Aqui `Resumo` fica com receiver de valor só para não quebrar o código dos capítulos anteriores; em tipos novos, siga a regra.
+
+### O conjunto de métodos muda
+
+Os métodos com receiver de ponteiro pertencem ao tipo `*Feed`, não ao tipo `Feed`. Isso importa para interfaces:
+
+```go
+// exemplos/interface.go
+type Seguivel interface {
+	Seguir()
+}
+
+feed := Feed{Nome: "Go Blog"}
+var s Seguivel = &feed // ok: *Feed tem Seguir
+// var s Seguivel = feed // não compila: Feed (valor) não implementa Seguivel
+s.Seguir()
+```
+
+A conversão automática da chamada `feed.Seguir()` não vale na hora de guardar o valor numa interface. A regra: um `*T` tem os métodos de receiver `*T` e `T`; um `T` tem só os de receiver `T`.
+
+## Ponteiros em slices e maps
+
+O capítulo de loops avisou: a variável do `range` é uma cópia do elemento. Com `Seguir`, isso vira bug silencioso:
+
+```go
+// exemplos/range.go
+feeds := []Feed{{Nome: "Go Blog"}, {Nome: "Rust Blog"}}
+
+for _, f := range feeds {
+	f.Seguir() // segue a CÓPIA f; feeds não muda
+}
+
+for i := range feeds {
+	feeds[i].Seguir() // elemento do slice é endereçável: altera de verdade
+}
+```
+
+Em maps a situação é mais rígida: como o capítulo anterior mostrou, valores de map não são endereçáveis, e `feeds[url].Seguir()` nem compila quando o map é `map[string]Feed`. A solução idiomática é guardar ponteiros. O `agregador` ganha um catálogo:
+
+```go
+// catalogo.go
+package main
+
+import "fmt"
+
+// catalogo guarda os feeds cadastrados, indexados pela URL.
+type catalogo struct {
+	feeds map[string]*Feed
+}
+
+func novoCatalogo() *catalogo {
+	return &catalogo{feeds: make(map[string]*Feed)}
+}
+
+func (c *catalogo) adicionar(f Feed) error {
+	if _, ok := c.feeds[f.URL]; ok {
+		return fmt.Errorf("feed já cadastrado: %s", f.URL)
+	}
+	c.feeds[f.URL] = &f // f é a cópia recebida; cada chamada tem a sua
+	return nil
+}
+
+func (c *catalogo) seguir(url string) error {
+	f, ok := c.feeds[url]
+	if !ok {
+		return fmt.Errorf("feed não encontrado: %s", url)
+	}
+	f.Seguir() // f é *Feed: altera o feed guardado no map
+	return nil
+}
+
+// buscar devolve uma cópia, para que quem chama não altere o catálogo por fora.
+func (c *catalogo) buscar(url string) (Feed, bool) {
+	f, ok := c.feeds[url]
+	if !ok {
+		return Feed{}, false
+	}
+	return *f, true
+}
+```
+
+`novoCatalogo` devolve `*catalogo` porque o catálogo é um objeto com identidade: todo mundo que o usa deve enxergar o mesmo. E `buscar` devolve uma cópia de propósito. Se devolvesse o `*Feed` interno, qualquer parte do programa poderia alterar `Seguidores` sem passar pelas regras do catálogo. Decidir o que expor por ponteiro é decidir quem pode mudar o quê.
+
+No prompt, os comandos ficam simples:
+
+```go
+// main.go (trecho do switch de comandos)
+case "seguir":
+	if len(campos) < 2 {
+		fmt.Println("uso: seguir <url>")
+		continue
+	}
+	if err := cat.seguir(campos[1]); err != nil {
+		fmt.Println("erro:", err)
+		continue
+	}
+	f, _ := cat.buscar(campos[1]) // existe: seguir acabou de encontrá-lo
+	fmt.Printf("%s agora tem %d seguidores\n", f.Nome, f.Seguidores)
+```
+
+<Callout type="warning" title="Ponteiro para elemento de slice depois de append">
+`p := &posts[0]` aponta para uma posição do array atual do slice. Se depois um `posts = append(posts, novo)` precisar realocar, o slice passa a usar um array novo e `p` continua apontando para o antigo: alterações via `p` não aparecem mais em `posts`. Não guarde ponteiros para elementos de um slice que ainda vai crescer; guarde o índice, ou use um `[]*Post` desde o começo.
+</Callout>
+
+## A interface que não é nil
+
+Um valor de interface (como `error`) guarda dois dados: o **tipo** concreto e o **valor**. Ele só é igual a `nil` quando os dois estão vazios. Um ponteiro nil de um tipo concreto, guardado numa interface, produz uma interface com tipo preenchido e valor nil, que **não** é nil:
+
+```go
+// exemplos/nil_interface.go
+type erroValidacao struct{ motivo string }
+
+func (e *erroValidacao) Error() string { return e.motivo }
+
+// ERRADO: o tipo de retorno é o ponteiro concreto.
+func validar(url string) *erroValidacao {
+	if !strings.HasPrefix(url, "https://") {
+		return &erroValidacao{motivo: "a URL do feed precisa usar https"}
+	}
+	return nil
+}
+
+func main() {
+	var err error = validar("https://go.dev/blog/feed.atom")
+	fmt.Println(err != nil) // true, embora a validação tenha passado
+}
+```
+
+<Callout type="warning" title="Devolva error, nunca o ponteiro concreto">
+O mesmo vale para o seu `ErroFeedInvalido`: funções que podem falhar devem declarar o retorno como `error` e escrever `return nil` explicitamente no caminho de sucesso. Declarar o retorno como `*ErroFeedInvalido` e depois guardá-lo num `error` gera uma interface com tipo e valor nil, que passa no teste `err != nil` e faz o programa tratar sucesso como falha.
+</Callout>
+
+## Quando usar ponteiro
+
+Use ponteiro quando:
+
+- **A função ou método precisa alterar o valor** (`Seguir`, `catalogo.adicionar`).
+- **O valor é grande** e copiá-lo a cada chamada pesa. "Grande" aqui é uma struct com muitos campos ou arrays embutidos; meça antes de otimizar.
+- **A ausência de valor precisa ser representada.** Um `*time.Time` nil pode significar "nunca buscado", diferente de qualquer data. É exatamente o caso do `ultima_busca_em TIMESTAMP NULL` que a tabela `feeds` vai ter no Nível 1, onde aparecem também os tipos `sql.Null*`.
+- **O valor tem identidade** e todos devem enxergar o mesmo (o catálogo, uma conexão com o banco, a configuração da API).
+
+Evite ponteiro quando o tipo é pequeno e imutável na prática (um `int`, uma `string`, uma struct de dois campos), e para slices e maps, que já carregam uma referência ao conteúdo: `*[]Post` raramente é o que você quer. Ponteiro também não é automaticamente mais rápido: um valor que escapa para o heap custa alocação e trabalho extra do coletor de lixo, enquanto cópias pequenas na pilha são baratíssimas. O capítulo de desempenho no Nível 3 mostra como medir.
+
+<Callout type="tip" title="Valor zero útil">
+Prefira tipos cujo valor zero já funcione. `Feed{}` com `Seguidores` zero é um feed válido sem seguidores; um `catalogo{}` com o map nil, não, porque escrever nele dá panic. Por isso o catálogo tem construtor (`novoCatalogo`). Quando o valor zero não serve, ofereça um construtor e use-o em todo lugar.
+</Callout>
+
+## O que esta versão ainda não faz
+
+Tudo do `agregador` vive em `package main`, numa pasta só: tipos de domínio, filtros, catálogo, prompt. Não há fronteira entre o que é regra do agregador e o que é interface com o usuário, e nada impede o código do terminal de mexer no map interno do catálogo. O próximo capítulo, que abre o Nível 1, separa o código em pacotes, explica módulos e dependências externas e prepara o ambiente local para transformar o projeto num servidor HTTP.
+
+## Na entrevista
+
+**Qual a diferença entre `&` e `*`?** `&x` obtém o endereço de `x`, produzindo um ponteiro. `*` tem dois papéis: em tipos, `*T` é "ponteiro para T"; em expressões, `*p` acessa o valor apontado por `p`, para ler ou escrever.
+
+**Quando usar receiver de ponteiro?** Quando o método altera o receptor, quando a struct é grande ou contém campos que não devem ser copiados (como `sync.Mutex`), e por consistência, se outros métodos do tipo já usam ponteiro.
+
+**Por que `var s Seguivel = feed` não compila se `Seguir` tem receiver de ponteiro?** Porque o conjunto de métodos de `Feed` só inclui os de receiver de valor. Métodos de receiver `*Feed` pertencem a `*Feed`; é preciso guardar `&feed` na interface.
+
+**Como uma interface pode ser diferente de nil guardando um ponteiro nil?** Uma interface guarda tipo e valor. Com um `*T` nil dentro, o tipo está preenchido, então a interface não é nil. Por isso funções devolvem `error` e escrevem `return nil` explicitamente.
+
+**Ponteiros deixam o código mais rápido?** Nem sempre. Evitam cópias, mas podem forçar alocação no heap e aumentar o trabalho do coletor de lixo. Para tipos pequenos, passar por valor costuma ser tão rápido quanto ou mais.
+
+## Pratique
+
+1. Implemente o comando `deixar <url>` no prompt usando `DeixarDeSeguir` através do catálogo, tratando o erro de feed sem seguidores.
+2. Troque o laço `for _, f := range feeds { f.Seguir() }` por um que funcione, de duas formas: com índice, e mudando o slice para `[]*Feed`. Discuta o que cada versão implica para quem mais usa o slice.
+3. Reproduza o bug do ponteiro velho: pegue `p := &posts[0]`, faça `append` até realocar (monitore `cap`), altere `p.Titulo` e mostre que `posts[0]` não mudou.
+4. Escreva `func (c *catalogo) maisSeguidos(n int) []Feed`, que devolve cópias dos `n` feeds com mais seguidores, ordenados. Por que devolver `[]Feed` e não `[]*Feed`?
+5. Reproduza o caso da interface não nil com o seu `ErroFeedInvalido` e corrija mudando apenas a assinatura da função.
+
+<Quiz question="Depois de x := 50; y := &x; *y = 100, quanto vale x?" options={["100","50","O endereço de y","O código não compila"]} answer={0} explanation="y guarda o endereço de x, e *y = 100 escreve nesse endereço. Alterar o valor apontado altera a própria variável x." />
+
+<Quiz question="Feed tem func (f *Feed) Seguir(). Qual atribuição compila para var s Seguivel, onde Seguivel exige Seguir()?" options={["s = Feed{}","s = feed (uma variável Feed)","s = &feed","Nenhuma, interfaces não aceitam ponteiros"]} answer={2} explanation="O método com receiver de ponteiro pertence ao tipo *Feed. Só um *Feed implementa a interface; o valor Feed não tem Seguir no seu conjunto de métodos." />
+
+<Quiz question="O que acontece em: var f *Feed; fmt.Println(f.Nome) ?" options={["Imprime uma string vazia","Panic por desreferência de ponteiro nil","Erro de compilação","Imprime nil"]} answer={1} explanation="f é um ponteiro com valor zero, nil. Acessar um campo através dele exige desreferenciar, o que causa panic em tempo de execução. O compilador não detecta isso." />
+
+## Base no CodeForge
+
+- [Ponteiros em Go](/learn/go/ponteiros): sintaxe e exercícios adicionais.
+- [Structs e métodos em Go](/learn/go/structs-e-metodos): receivers de valor e de ponteiro com mais exemplos.
+- [Interfaces em Go](/learn/go/interfaces): conjunto de métodos e o caso da interface nil.
+- [Go: Funções de primeira classe, closures e defer](/learn/carreira-go/go-funcoes-avancadas-closures-defer): o capítulo anterior.
+- [Go: Pacotes, módulos e ambiente de desenvolvimento local](/learn/carreira-go/go-pacotes-modulos-ambiente-local): o próximo capítulo, que abre o Nível 1.
+
+## Referências
+
+- [A Tour of Go: Pointers](https://go.dev/tour/moretypes/1)
+- [Go FAQ: Should I define methods on values or pointers?](https://go.dev/doc/faq#methods_on_values_or_pointers)
+- [Go FAQ: Why is my nil error value not equal to nil?](https://go.dev/doc/faq#nil_error)
+- [Effective Go: Pointers vs. Values](https://go.dev/doc/effective_go#pointers_vs_values)

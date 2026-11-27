@@ -1,0 +1,487 @@
+---
+title: "Kubernetes com Go: deploy, probes e configuração"
+kind: lesson
+---
+
+O `compose.yaml` levou o `agregador` longe: sobe banco, Redis, Kafka e os três binários com um comando. Mas ele vive numa máquina só. Se o processo da API travar, ninguém o reinicia; se a carga triplicar às 9h, ninguém sobe mais réplicas; se a máquina cair, tudo cai junto. E um deploy ainda funciona como "derrubar o container antigo e subir o novo", com requisições cortadas no meio. Um orquestrador resolve essas coisas declarativamente: você descreve o estado desejado (três réplicas da API, uma do scraper, cada uma com tanto de memória) e o Kubernetes trabalha sem parar para que o estado real alcance o desejado.
+
+Para isso funcionar bem, o cluster e a aplicação precisam conversar. O Kubernetes pergunta à API se ela está viva e se está pronta para receber tráfego, avisa com um `SIGTERM` antes de matá-la e impõe limites de CPU e memória que o runtime do Go precisa respeitar. O `agregador` ganha os manifestos dos três serviços, um binário de migração rodado como Job, a rota `/readyz` que testa o banco, um `/livez` no servidor administrativo dos serviços de fundo, um graceful shutdown que não perde requisições durante o rolling update e um HPA que escala a API pela CPU.
+
+**Você vai aprender:**
+
+- Traduzir o compose em Deployments, Services, ConfigMap e Secret, e rodar migrações como Job
+- Diferenciar liveness, readiness e startup probes, e o que cada uma deve verificar
+- Fazer o graceful shutdown do Go funcionar com o ciclo de vida do pod (`preStop` e `terminationGracePeriodSeconds`)
+- Definir requests e limits, e alinhar `GOMAXPROCS` e `GOMEMLIMIT` ao container
+- Rodar o scraper como réplica única e escalar a API com HPA
+- Endurecer o pod com `securityContext` e investigar problemas com `kubectl`
+
+## Do compose ao cluster
+
+Cada serviço do compose vira um **Deployment**: o objeto que mantém N réplicas de um **pod** (um ou mais containers que compartilham rede) e faz rolling update quando a imagem muda. Um **Service** dá um nome DNS estável e balanceia entre os pods que estão prontos. A configuração sai do arquivo `.env` para um **ConfigMap** (valores comuns) e um **Secret** (senhas e chaves). As dependências (PostgreSQL, Redis, Kafka) não entram nos manifestos deste capítulo: em produção, use serviços gerenciados da sua nuvem ou operadores dedicados (CloudNativePG para o PostgreSQL, Strimzi para o Kafka), que cuidam de backup, réplicas e atualizações melhor do que um Deployment escrito à mão.
+
+Para praticar localmente, o **kind** cria um cluster dentro do Docker:
+
+```bash
+kind create cluster --name agregador
+kubectl create namespace agregador
+kubectl config set-context --current --namespace agregador
+
+# se a imagem no GHCR for privada, o cluster precisa de credencial para baixá-la
+kubectl create secret docker-registry ghcr --docker-server=ghcr.io \
+  --docker-username=seu-usuario --docker-password="$GHCR_TOKEN"
+```
+
+Este capítulo assume a imagem publicada pelo CI, `ghcr.io/seu-usuario/agregador`, com os binários na raiz (`/api`, `/scraper`, `/notificador` e o novo `/migrar`), escolhidos pelo `command` de cada container. Se o seu Dockerfile usa outros caminhos ou uma imagem por binário, ajuste os manifestos. Use sempre uma tag imutável (o SHA do commit ou uma versão); `latest` torna impossível saber o que está rodando e impede o rollback.
+
+## Migrações como Job
+
+No compose, um container do goose aplicava as migrações antes de a API subir. No cluster, a forma mais simples e portátil é embutir as migrações num binário próprio, com `embed`, e rodá-lo como **Job**: um pod que executa até terminar, com novas tentativas em caso de falha.
+
+```go
+// sql/schema/embed.go
+package schema
+
+import "embed"
+
+//go:embed *.sql
+var FS embed.FS
+```
+
+```go
+// cmd/migrar/main.go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+
+	"github.com/seu-usuario/agregador/sql/schema"
+)
+
+func main() {
+	if err := executar(); err != nil {
+		slog.Error("migração falhou", "erro", err)
+		os.Exit(1)
+	}
+	slog.Info("migrações aplicadas")
+}
+
+func executar() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	dbURL := os.Getenv("DB_URL")
+	if dbURL == "" {
+		return errors.New("DB_URL não definida")
+	}
+	db, err := sql.Open("pgx", dbURL)
+	if err != nil {
+		return fmt.Errorf("abrir banco: %w", err)
+	}
+	defer db.Close()
+
+	goose.SetBaseFS(schema.FS)
+	if err := goose.SetDialect("postgres"); err != nil {
+		return err
+	}
+	return goose.UpContext(ctx, db, ".")
+}
+```
+
+O Dockerfile passa a compilar também `./cmd/migrar` (com `go build -o /out/ ./cmd/...`, todos os comandos saem de uma vez). O Job usa a mesma imagem que os serviços, o que garante que as migrações aplicadas são exatamente as da versão que vai subir:
+
+```yaml
+# deploy/k8s/migracao.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrar-v1-4-0
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      imagePullSecrets: [{ name: ghcr }]
+      containers:
+        - name: migrar
+          image: ghcr.io/seu-usuario/agregador:1.4.0
+          command: ["/migrar"]
+          env:
+            - name: DB_URL
+              valueFrom:
+                secretKeyRef: { name: agregador-segredos, key: DB_URL }
+```
+
+O spec de um Job não pode ser alterado depois de criado, por isso o nome carrega a versão. Rode-o antes de atualizar os Deployments e espere com `kubectl wait --for=condition=complete job/migrar-v1-4-0 --timeout=5m`. O próximo capítulo automatiza essa ordem com um hook do Helm.
+
+## ConfigMap e Secret
+
+```yaml
+# deploy/k8s/config.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agregador-config
+data:
+  PORT: "8080"
+  GRPC_PORT: "50051"
+  ADMIN_PORT: "8081"
+  LOG_FORMATO: "json"
+  REDIS_URL: "redis://redis:6379/0"
+  KAFKA_BROKERS: "kafka:9092"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.observabilidade:4317"
+```
+
+```bash
+kubectl create secret generic agregador-segredos \
+  --from-literal=DB_URL='postgres://agregador:senha@postgres:5432/agregador?sslmode=require' \
+  --from-literal=JWT_SECRET="$(openssl rand -hex 32)"
+```
+
+Use os nomes de variáveis que o seu `internal/config` lê; os de cima seguem os capítulos anteriores. O pacote de configuração, que valida tudo na partida e falha cedo, vale ouro aqui: um pod com configuração errada morre com uma mensagem clara em `kubectl logs`, em vez de subir e falhar na primeira requisição. Um Secret do Kubernetes é só codificado em base64, não cifrado: quem lê o objeto lê a senha. Restrinja o acesso com RBAC, ligue a cifragem do etcd e, em produção, sincronize segredos de um cofre (Azure Key Vault, AWS Secrets Manager, Vault) com o External Secrets Operator. Nunca versione um manifesto de Secret com valores reais.
+
+## O Deployment da API
+
+```yaml
+# deploy/k8s/api.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels: { app.kubernetes.io/name: agregador, app.kubernetes.io/component: api }
+spec:
+  # sem "replicas": quem decide é o HPA, adiante
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: { app.kubernetes.io/name: agregador, app.kubernetes.io/component: api }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: agregador, app.kubernetes.io/component: api }
+    spec:
+      terminationGracePeriodSeconds: 45
+      imagePullSecrets: [{ name: ghcr }]
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: api
+          image: ghcr.io/seu-usuario/agregador:1.4.0
+          command: ["/api"]
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: grpc, containerPort: 50051 }
+            - { name: admin, containerPort: 8081 }
+          envFrom:
+            - configMapRef: { name: agregador-config }
+            - secretRef: { name: agregador-segredos }
+          env:
+            - name: GOMEMLIMIT
+              value: "230MiB"
+          resources:
+            requests: { cpu: 250m, memory: 192Mi }
+            limits: { memory: 256Mi }
+          startupProbe:
+            httpGet: { path: /v1/healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 15
+          livenessProbe:
+            httpGet: { path: /v1/healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep: { seconds: 5 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+```
+
+O `maxUnavailable: 0` com `maxSurge: 1` faz o rolling update subir um pod novo, esperar que ele fique pronto e só então remover um antigo: a capacidade nunca cai durante o deploy. O `securityContext` aproveita que a imagem distroless já roda como usuário sem privilégio: o sistema de arquivos fica somente leitura (um binário Go estático não precisa escrever em disco) e todas as capabilities do Linux são removidas.
+
+## Liveness, readiness e startup
+
+As três probes respondem perguntas diferentes, e confundi-las é a origem de muitos incidentes.
+
+- **Liveness**: "o processo está travado e precisa ser reiniciado?". Se falhar, o kubelet mata o container. Deve verificar só o próprio processo: se o servidor HTTP responde, o processo está vivo. É o papel do `/v1/healthz` que existe desde o Nível 1.
+- **Readiness**: "este pod deve receber tráfego agora?". Se falhar, o pod sai dos endpoints do Service, mas não é reiniciado. Pode verificar dependências sem as quais o pod não consegue atender, como o banco.
+- **Startup**: "o processo terminou de iniciar?". Enquanto ela não passa, as outras duas não rodam. Serve para dar tempo à partida sem afrouxar a liveness. Um binário Go sobe em milissegundos, então ela é curta aqui.
+
+```go
+// internal/api/prontidao.go
+package api
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"sync/atomic"
+	"time"
+)
+
+type Pinger interface {
+	PingContext(ctx context.Context) error
+}
+
+// Prontidao responde ao /readyz: pronto se o banco responde e o pod não está encerrando.
+type Prontidao struct {
+	db         Pinger
+	encerrando atomic.Bool
+}
+
+func NovaProntidao(db Pinger) *Prontidao { return &Prontidao{db: db} }
+
+func (p *Prontidao) Encerrar() { p.encerrando.Store(true) }
+
+func (p *Prontidao) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.encerrando.Load() {
+		responderErro(w, http.StatusServiceUnavailable, "encerrando")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	if err := p.db.PingContext(ctx); err != nil {
+		slog.WarnContext(ctx, "readyz: banco indisponível", "erro", err)
+		responderErro(w, http.StatusServiceUnavailable, "banco indisponível")
+		return
+	}
+	responderJSON(w, http.StatusOK, map[string]string{"status": "pronto"})
+}
+```
+
+```go
+// internal/api/rotas.go (trecho)
+r.Method(http.MethodGet, "/readyz", prontidao) // fora do /v1, do rate limit e da autenticação
+```
+
+O `*sql.DB` satisfaz `Pinger`, e nos testes um falso de três linhas simula o banco fora do ar. O Redis fica de fora de propósito: como o cache é fail-open (capítulo de Redis), a API atende sem ele, e tirá-la do balanceamento por causa dele seria transformar lentidão em indisponibilidade. A rota também deve ficar fora do filtro de traces e do middleware de log, ou as sondas a cada 5 segundos vão dominar os dois.
+
+<Callout type="warning" title="Liveness que testa o banco derruba o cluster inteiro">
+Se a liveness consultar o PostgreSQL, uma lentidão de 30 segundos no banco faz todas as réplicas falharem a probe ao mesmo tempo, e o kubelet reinicia todas. Elas voltam, abrem conexões juntas, sobrecarregam o banco que já estava lento, falham de novo, e o ciclo continua. Um problema numa dependência virou uma queda total causada pela própria plataforma. Liveness verifica só o processo; dependências vão para a readiness, que apenas tira o pod do balanceamento.
+</Callout>
+
+## Graceful shutdown no ciclo de vida do pod
+
+Quando um pod é removido (rolling update, scale down, nó drenado), duas coisas acontecem em paralelo: o kubelet inicia o encerramento do container, e o plano de controle remove o pod dos endpoints do Service, o que leva alguns segundos para chegar a todos os nós e balanceadores. Se a API parar de aceitar conexões imediatamente, as requisições roteadas nesse intervalo recebem erro de conexão. A sequência correta:
+
+1. O kubelet executa o `preStop`. O `sleep` de 5 segundos dá tempo para os endpoints serem atualizados, enquanto o pod continua atendendo normalmente. Como a imagem distroless não tem shell nem o binário `sleep`, usa-se a ação `sleep` nativa do Kubernetes (habilitada por padrão desde a versão 1.30), e não um `exec` com `["sleep", "5"]`, que falharia.
+2. O kubelet envia `SIGTERM`. O `signal.NotifyContext` do capítulo de context cancela o contexto principal.
+3. A API marca a prontidão como encerrando e chama `Shutdown`, que para de aceitar conexões novas e espera as requisições em andamento terminarem.
+4. Se o processo não terminar dentro de `terminationGracePeriodSeconds` (contado desde o início do `preStop`), recebe `SIGKILL`.
+
+```go
+// cmd/api/main.go (trecho)
+<-ctx.Done() // SIGTERM recebido, depois do preStop
+logger.Info("encerrando: drenando requisições")
+prontidao.Encerrar()
+
+ctxFim, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+grpcSrv.GracefulStop()
+return errors.Join(
+	srv.Shutdown(ctxFim),
+	servidorAdmin.Shutdown(ctxFim),
+)
+```
+
+As contas precisam fechar: 5 segundos de `preStop` mais até 30 de `Shutdown` cabem nos 45 de `terminationGracePeriodSeconds`, com folga para encerrar a telemetria. O `GracefulStop` do gRPC espera as chamadas em andamento sem prazo; se houver streams longos, rode-o numa goroutine e chame `Stop` quando o `ctxFim` expirar.
+
+## Recursos, GOMAXPROCS e GOMEMLIMIT
+
+Os **requests** são a reserva usada pelo escalonador para escolher o nó e a base para o HPA; os **limits** são o teto. Passar do limite de memória faz o kernel matar o processo (OOMKilled); passar do limite de CPU faz o processo ser estrangulado (*throttling*), o que aparece como latência alta sem CPU alta nas métricas.
+
+O runtime do Go precisa saber desses limites. Desde o Go 1.25, o **GOMAXPROCS** considera o limite de CPU do cgroup: num container com `limits.cpu: 2` num nó de 16 núcleos, ele usa 2, e não mais 16 (antes, era preciso a biblioteca `go.uber.org/automaxprocs`). O runtime também reavalia o valor se o limite mudar. Sem limite de CPU, como no manifesto acima, o GOMAXPROCS é o número de núcleos do nó. Muitas equipes preferem não definir limite de CPU, para aproveitar a CPU ociosa do nó sem throttling; nesse caso, se o nó for grande, vale fixar o GOMAXPROCS a partir do request:
+
+```yaml
+env:
+  - name: GOMAXPROCS
+    valueFrom:
+      resourceFieldRef: { resource: requests.cpu, divisor: "1" } # arredonda para cima
+```
+
+A **memória** não tem essa adaptação automática. Por isso o `GOMEMLIMIT` do capítulo anterior aparece no manifesto, em cerca de 90% do `limits.memory`. Mantenha os dois valores juntos: quem aumentar o limite e esquecer o `GOMEMLIMIT` desperdiça memória; quem reduzir o limite e esquecer passa a ter OOMKilled.
+
+## Scraper e notificador
+
+O scraper usa `ProximosFeedsParaBuscar` sem nenhuma coordenação entre instâncias: duas réplicas buscariam os mesmos feeds ao mesmo tempo. Ele roda com **uma réplica** e estratégia `Recreate`, que remove o pod antigo antes de criar o novo, para que um deploy nunca tenha dois rodando. (Para escalar o scraper horizontalmente, a consulta precisaria reservar feeds com `FOR UPDATE SKIP LOCKED` ou usar eleição de líder.)
+
+```yaml
+# deploy/k8s/scraper.yaml (trecho do spec)
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  template:
+    spec:
+      containers:
+        - name: scraper
+          image: ghcr.io/seu-usuario/agregador:1.4.0
+          command: ["/scraper"]
+          ports: [{ name: admin, containerPort: 8081 }]
+          livenessProbe:
+            httpGet: { path: /livez, port: admin }
+            periodSeconds: 30
+            failureThreshold: 3
+```
+
+Sem servidor HTTP público, o scraper responde à liveness pelo servidor administrativo, que ganha a rota `/livez`. Para um processo de fundo, "vivo" significa "ainda trabalhando": se o último ciclo terminou há mais de três intervalos, o laço travou, e reiniciar é a resposta certa.
+
+```go
+// internal/admin/admin.go (trecho de NovoServidor, que ganha o parâmetro vivo func() error)
+mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
+	if err := vivo(); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+})
+```
+
+```go
+// internal/scraper/vida.go
+package scraper
+
+import (
+	"fmt"
+	"time"
+)
+
+// Vivo falha se o último ciclo terminou há mais de três intervalos.
+// ultimoCiclo (atomic.Int64, em UnixNano) é gravado no fim de cada ciclo e na partida.
+func (s *Scraper) Vivo() error {
+	desde := time.Since(time.Unix(0, s.ultimoCiclo.Load()))
+	if limite := 3 * s.intervalo; desde > limite {
+		return fmt.Errorf("último ciclo há %s (limite %s)", desde.Round(time.Second), limite)
+	}
+	return nil
+}
+```
+
+A API passa `func() error { return nil }` como `vivo`. O notificador, por estar num consumer group do Kafka, escala até o número de partições de `posts.criados`: réplicas além disso ficam ociosas. Ele usa a mesma estrutura do scraper, com `replicas: 2` e rolling update, e o graceful shutdown dele precisa confirmar os offsets já processados antes de sair, para que a próxima réplica não reprocesse um lote inteiro.
+
+## Service, HPA e PodDisruptionBudget
+
+```yaml
+# deploy/k8s/api.yaml (continuação)
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector: { app.kubernetes.io/name: agregador, app.kubernetes.io/component: api }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+    - { name: grpc, port: 50051, targetPort: grpc }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: api }
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: agregador, app.kubernetes.io/component: api }
+```
+
+A porta administrativa não está no Service: o Prometheus coleta direto dos pods (por um `ServiceMonitor` do Prometheus Operator ou por anotações), e o pprof é acessado com `kubectl port-forward`. O HPA calcula a utilização em relação ao **request** de CPU, por isso requests realistas são pré-requisito, e depende do metrics-server instalado no cluster. O PDB impede que uma manutenção de nós derrube todas as réplicas de uma vez. Para expor a API fora do cluster, um Ingress ou um Gateway (Gateway API) aponta para o Service `api`, com TLS terminado ali.
+
+<Callout type="tip" title="Com HPA, tire o replicas do Deployment">
+Se o manifesto do Deployment tiver `replicas: 2` e o HPA tiver escalado para 7, cada `kubectl apply` volta o número para 2, e o HPA precisa reescalar; no meio de um pico, isso derruba a capacidade justamente no deploy. Quando um HPA controla o Deployment, omita o campo `replicas` do manifesto e deixe o HPA como única fonte.
+</Callout>
+
+## Aplicando e investigando
+
+```bash
+kubectl apply -f deploy/k8s/config.yaml
+kubectl apply -f deploy/k8s/migracao.yaml
+kubectl wait --for=condition=complete job/migrar-v1-4-0 --timeout=5m
+kubectl apply -f deploy/k8s/api.yaml -f deploy/k8s/scraper.yaml -f deploy/k8s/notificador.yaml
+kubectl rollout status deployment/api
+
+kubectl get pods -o wide                        # STATUS, RESTARTS e o nó de cada pod
+kubectl describe pod api-7c9f8d6b5-x2k4q        # eventos: probe falhando, OOMKilled, imagem não encontrada
+kubectl logs deployment/api --previous          # logs do container que morreu
+kubectl port-forward deployment/api 8081:8081   # pprof e /metrics na sua máquina
+kubectl rollout undo deployment/api             # volta para a revisão anterior
+```
+
+Os sintomas mais comuns têm causas conhecidas: `ImagePullBackOff` é tag errada ou falta do `imagePullSecrets`; `CrashLoopBackOff` é o processo saindo logo na partida (configuração inválida, quase sempre, e o `--previous` mostra o motivo); `OOMKilled` na descrição do pod pede revisão do limite e do `GOMEMLIMIT`; e pods `Running` mas fora do Service (`0/1` em READY) indicam readiness falhando.
+
+## O que esta versão ainda não faz
+
+Os manifestos funcionam, mas repetem a mesma imagem, os mesmos rótulos e o mesmo bloco de segurança em três arquivos, a versão está escrita em cinco lugares, e homologação e produção precisariam de cópias quase idênticas com valores diferentes. A ordem migração antes do deploy depende de alguém rodar os comandos na sequência certa, e o rollback é manual. O próximo e último capítulo de conteúdo empacota tudo num chart do Helm e liga o deploy ao GitHub Actions e ao Argo CD.
+
+## Na entrevista
+
+**Qual a diferença entre liveness e readiness?** A liveness decide se o container deve ser reiniciado e deve verificar só o próprio processo. A readiness decide se o pod recebe tráfego e pode verificar dependências essenciais, como o banco. Colocar dependências na liveness causa reinícios em cascata quando a dependência fica lenta.
+
+**Como garantir que um deploy não perca requisições?** Rolling update com `maxUnavailable: 0`, readiness correta para que pods novos só recebam tráfego prontos, um `preStop` com pausa para a remoção dos endpoints se propagar, graceful shutdown no `SIGTERM` com `Shutdown` e um `terminationGracePeriodSeconds` maior que a soma das duas esperas.
+
+**Por que definir GOMEMLIMIT num container, e o que mudou com o GOMAXPROCS no Go 1.25?** O GC do Go não conhece o limite de memória do cgroup; sem GOMEMLIMIT, o heap pode crescer até o kernel matar o processo. Já o GOMAXPROCS, desde o Go 1.25, respeita o limite de CPU do cgroup automaticamente, evitando dezenas de threads disputando uma cota pequena, o que causava throttling.
+
+**Como rodar um processo que não pode ter duas instâncias, como o scraper?** Com `replicas: 1` e estratégia `Recreate`, para que o deploy remova o antigo antes de criar o novo. Se precisar de alta disponibilidade, use eleição de líder (o client-go tem um pacote para isso, baseado em Lease) ou faça o trabalho ser seguro para concorrência, reservando itens com `SELECT ... FOR UPDATE SKIP LOCKED`.
+
+**O que acontece quando um container passa do limite de CPU e do de memória?** CPU é um recurso comprimível: o processo é estrangulado e fica lento, sem morrer. Memória não é: o kernel mata o processo com OOMKilled e o kubelet o reinicia.
+
+## Pratique
+
+1. Crie o cluster com kind, aplique os manifestos e confira com `kubectl get pods` que a API tem duas réplicas prontas, o scraper uma e o notificador duas.
+2. Durante um teste de carga contínuo em `GET /v1/posts`, troque a tag da imagem e acompanhe o rolling update. Conte as respostas com erro; depois remova o `preStop` e repita para ver a diferença.
+3. Pare o PostgreSQL e observe: os pods da API devem ficar `0/1` em READY, sem reinícios. Depois coloque o ping do banco na liveness e observe o efeito.
+4. Faça o notificador expor `/livez` e escreva um teste para o `Vivo` do scraper que simula um ciclo atrasado.
+5. Gere carga suficiente para o HPA escalar a API, acompanhe com `kubectl get hpa -w` e explique por que a redução de réplicas demora alguns minutos.
+
+<Quiz question="A readiness probe de um pod falha. O que o Kubernetes faz?" options={["Reinicia o container","Remove o pod dos endpoints do Service, sem reiniciá-lo","Apaga o pod e cria outro em um nó diferente","Aumenta o número de réplicas pelo HPA"]} answer={1} explanation="Readiness controla apenas se o pod recebe tráfego. Quem reinicia o container é a liveness. Por isso dependências externas vão na readiness: o pod sai do balanceamento e volta sozinho quando a dependência se recupera." />
+
+<Quiz question="Por que o preStop do agregador usa a ação sleep nativa em vez de exec com o comando sleep?" options={["Porque exec não é permitido em Deployments","Porque a ação nativa é mais precisa","Porque a imagem distroless não tem shell nem o binário sleep, e o exec falharia","Porque o sleep do Linux não aceita segundos"]} answer={2} explanation="A imagem distroless contém só o binário Go e o mínimo de arquivos. A ação sleep do lifecycle é executada pelo kubelet, sem depender de nada dentro do container." />
+
+<Quiz question="Um Deployment com HPA tem replicas: 2 no manifesto, e o HPA escalou para 8. O que acontece no próximo kubectl apply?" options={["O número volta para 2 e o HPA precisa escalar de novo","Nada, o HPA tem prioridade sobre o manifesto","O apply falha com conflito","O HPA é desativado"]} answer={0} explanation="O apply grava o campo replicas declarado, derrubando a capacidade até o HPA reagir. Com HPA, o campo deve ser omitido do manifesto." />
+
+## Base no CodeForge
+
+- [Containers, namespaces e cgroups](/learn/sistemas-operacionais/containers-namespaces-cgroups): os limites que o Kubernetes aplica por baixo.
+- [Go: context, timeouts, cancelamento e graceful shutdown](/learn/carreira-go/go-context-timeouts-graceful-shutdown): o shutdown que este capítulo encaixa no ciclo do pod.
+- [Go: Docker com imagens multi-stage e distroless](/learn/carreira-go/go-docker-imagens-multi-stage): a imagem que os manifestos executam.
+- [Estratégias de deploy](/learn/system-design/estrategias-de-deploy): rolling, recreate, blue-green e canary.
+- [Gestão de segredos](/learn/system-design/gestao-de-segredos): por que o Secret do Kubernetes sozinho não basta.
+
+## Referências
+
+- [Kubernetes: liveness, readiness e startup probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/)
+- [Kubernetes: ciclo de vida do pod e encerramento](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination)
+- [Kubernetes: HorizontalPodAutoscaler](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)
+- [GOMAXPROCS ciente de containers no Go 1.25](https://go.dev/blog/container-aware-gomaxprocs)
+- [Notas de versão do Go 1.25](https://go.dev/doc/go1.25)

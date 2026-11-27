@@ -1,0 +1,344 @@
+---
+title: "Go: Usuários, chaves de API e middleware de autenticação"
+kind: lesson
+---
+
+Até aqui qualquer pessoa consegue criar um usuário no `agregador`, mas ninguém consegue provar que é aquele usuário na requisição seguinte. HTTP não tem memória: cada requisição chega sozinha, e o servidor precisa de alguma credencial dentro dela para saber quem está do outro lado. Sem isso, não existe "meus feeds", "minhas inscrições" nem "meus posts", só dados soltos que qualquer um lê e apaga.
+
+Neste ponto o `agregador` ganha identidade. Cada usuário recebe uma chave de API gerada pelo banco, uma migração nova acrescenta a coluna sem tocar na anterior, o pacote `internal/auth` extrai a chave do header `Authorization` e um middleware transforma "chave no header" em "usuário do banco" antes de o handler rodar. A primeira rota protegida é `GET /v1/usuarios`, que devolve o usuário dono da chave.
+
+**Você vai aprender:**
+
+- Evoluir o esquema com uma migração nova em vez de editar a antiga, e por que o `DEFAULT` volátil resolve as linhas existentes
+- Gerar e buscar usuários por chave de API com sqlc
+- Ler e validar o header `Authorization` num pacote próprio e testável
+- Escrever um middleware como função que recebe um handler e devolve outro (closure)
+- Escolher entre 400, 401, 403 e 500 nas falhas de autenticação
+
+## Por que chave de API, e não usuário e senha
+
+Uma chave de API é uma sequência longa e aleatória que o cliente manda em toda requisição. Por ser longa (64 caracteres hexadecimais, 256 bits), ela sozinha já identifica o usuário de forma única e é impossível de adivinhar por tentativa. Não há tela de login nem sessão: quem tem a chave age como o usuário.
+
+Esse modelo é comum em APIs consumidas por programas (scripts, integrações, CLIs), e é o que serve ao `agregador` agora. Ele tem dois custos que você precisa conhecer desde já: a chave vale até ser trocada, e quem a vê num log, num print ou num repositório público vira o usuário. O capítulo de segurança do Nível 2 troca o armazenamento em texto puro por hash e acrescenta login com senha e JWT; o desenho de hoje é o ponto de partida, não o destino.
+
+## Migração 002: nunca edite uma migração aplicada
+
+A tabela `usuarios` já existe em produção (no seu banco local, pelo menos) com linhas dentro. Editar `001_usuarios.sql` não muda nada num banco que já a aplicou, porque o goose registra na tabela `goose_db_version` quais versões rodaram e não roda de novo. O resultado seria um esquema diferente em cada máquina. A regra é simples: migração aplicada é imutável; mudança nova é arquivo novo.
+
+```sql
+-- sql/schema/002_usuarios_chave_api.sql
+-- +goose Up
+ALTER TABLE usuarios
+    ADD COLUMN chave_api VARCHAR(64) UNIQUE NOT NULL
+    DEFAULT encode(sha256(random()::text::bytea), 'hex');
+
+-- +goose Down
+ALTER TABLE usuarios DROP COLUMN chave_api;
+```
+
+Leia a expressão de dentro para fora: `random()` gera um número, `::text::bytea` o transforma em bytes, `sha256` produz 32 bytes de tamanho fixo e `encode(..., 'hex')` os escreve como 64 caracteres hexadecimais. Daí o `VARCHAR(64)`.
+
+O `DEFAULT` não é enfeite. A coluna é `NOT NULL` e `UNIQUE`, e a tabela já tem usuários. Sem um padrão, o PostgreSQL teria de preencher as linhas existentes com `NULL` e a migração falharia. Com um padrão **volátil** (que muda a cada chamada, como `random()`), o banco reescreve a tabela e avalia a expressão uma vez por linha, então cada usuário antigo ganha a própria chave.
+
+```bash
+cd sql/schema
+goose postgres "postgres://agregador:agregador@localhost:5432/agregador" up
+cd ../..
+```
+
+```sql
+SELECT nome, chave_api FROM usuarios;
+-- Ana | 9f2c4e...   (64 caracteres)
+-- Rui | 41b07a...
+```
+
+<Callout type="warning" title="random() não é um gerador criptográfico">
+O `random()` do PostgreSQL é um gerador pseudoaleatório comum, adequado para sortear, não para segredos. O SHA-256 por cima só mistura os bits, não acrescenta entropia. Para o projeto de estudo ele basta; num sistema real, gere a chave no Go com `crypto/rand` (por exemplo `rand.Text()`, disponível desde o Go 1.24) ou use `gen_random_bytes(32)` da extensão `pgcrypto`. O capítulo de segurança faz essa troca.
+</Callout>
+
+## As queries: criar continua igual, buscar é nova
+
+Como a coluna tem `DEFAULT`, a query de criação não precisa mudar: basta não mencionar `chave_api` no `INSERT` e o banco preenche. O que muda é o retorno, porque `RETURNING *` agora inclui a coluna nova.
+
+```sql
+-- sql/queries/usuarios.sql
+-- name: CriarUsuario :one
+INSERT INTO usuarios (id, criado_em, atualizado_em, nome)
+VALUES ($1, $2, $3, $4)
+RETURNING *;
+
+-- name: ObterUsuarioPorChaveAPI :one
+SELECT * FROM usuarios WHERE chave_api = $1;
+```
+
+```bash
+sqlc generate
+```
+
+O sqlc lê as migrações (ignorando as seções `Down`), vê a coluna nova e regenera `internal/database`. A struct `database.Usuario` ganha o campo `ChaveApi string` e aparece o método `ObterUsuarioPorChaveAPI(ctx, chaveApi string) (Usuario, error)`. Repare no nome do campo: o sqlc só trata `id` como sigla por padrão, então `chave_api` vira `ChaveApi`, não `ChaveAPI`. Você não edita o código gerado; se quiser outra grafia, configure `rename` no `sqlc.yaml`.
+
+Gerar a chave no banco tem uma vantagem prática: a regra mora num lugar só. Se o Go também gerasse chaves, haveria dois algoritmos para manter iguais. A busca por `chave_api` é rápida porque a restrição `UNIQUE` cria um índice automaticamente.
+
+## A resposta JSON inclui a chave
+
+O tipo de resposta em `models.go` acompanha o banco. A chave aparece na resposta de criação, que é o único momento em que o cliente a recebe sem já tê-la:
+
+```go
+// models.go
+package main
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+type Usuario struct {
+	ID           uuid.UUID `json:"id"`
+	CriadoEm     time.Time `json:"criado_em"`
+	AtualizadoEm time.Time `json:"atualizado_em"`
+	Nome         string    `json:"nome"`
+	ChaveAPI     string    `json:"chave_api"`
+}
+
+func converterUsuario(u database.Usuario) Usuario {
+	return Usuario{
+		ID:           u.ID,
+		CriadoEm:     u.CriadoEm,
+		AtualizadoEm: u.AtualizadoEm,
+		Nome:         u.Nome,
+		ChaveAPI:     u.ChaveApi,
+	}
+}
+```
+
+Esquecer de copiar o campo novo na conversão é o erro mais comum deste passo: o banco gera a chave, o handler cria o usuário e a resposta sai sem `chave_api`, porque o campo ficou com o valor zero `""`. Sempre que uma coluna nova entrar, procure a função de conversão.
+
+## O pacote internal/auth
+
+A leitura do header não tem nada de HTTP específico do `agregador`: recebe um `http.Header` e devolve uma string ou um erro. Por isso ela vai para um pacote próprio, sem banco e sem handler, fácil de testar com uma tabela de casos (o primeiro capítulo do Nível 2 faz exatamente isso).
+
+O formato esperado é decisão de quem escreve a API. O `agregador` usa:
+
+```text
+Authorization: ApiKey 9f2c4e...
+```
+
+```go
+// internal/auth/auth.go
+package auth
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+)
+
+var (
+	ErrSemAutenticacao     = errors.New("nenhuma informação de autenticação enviada")
+	ErrCabecalhoMalformado = errors.New("header Authorization malformado")
+)
+
+// ObterChaveAPI extrai a chave de um header no formato
+// "Authorization: ApiKey <chave>".
+func ObterChaveAPI(headers http.Header) (string, error) {
+	valor := headers.Get("Authorization")
+	if valor == "" {
+		return "", ErrSemAutenticacao
+	}
+
+	partes := strings.Fields(valor)
+	if len(partes) != 2 || partes[0] != "ApiKey" {
+		return "", ErrCabecalhoMalformado
+	}
+	return partes[1], nil
+}
+```
+
+Três detalhes de Go idiomático aparecem aqui. `headers.Get` não diferencia maiúsculas no nome do header (`authorization` também funciona), porque `http.Header` normaliza as chaves. `strings.Fields` divide por qualquer sequência de espaços, mais tolerante que `strings.Split(valor, " ")`, que produz partes vazias com dois espaços seguidos. E as mensagens de erro começam com minúscula e sem ponto final, porque costumam ser embrulhadas em outras (`"erro de autenticação: header Authorization malformado"`).
+
+Os erros são **sentinelas** exportados (`ErrSemAutenticacao`), e não strings criadas na hora. Assim quem chama pode compará-los com `errors.Is` se precisar distinguir os casos.
+
+## O primeiro handler autenticado
+
+Antes de abstrair, escreva o handler de forma direta para enxergar o problema:
+
+```go
+// handler_usuario.go (versão direta, que vamos substituir)
+func (apiCfg *apiConfig) handlerObterUsuario(w http.ResponseWriter, r *http.Request) {
+	chave, err := auth.ObterChaveAPI(r.Header)
+	if err != nil {
+		responderErro(w, http.StatusUnauthorized, fmt.Sprintf("erro de autenticação: %v", err))
+		return
+	}
+
+	usuario, err := apiCfg.DB.ObterUsuarioPorChaveAPI(r.Context(), chave)
+	if err != nil {
+		responderErro(w, http.StatusUnauthorized, "chave de API inválida")
+		return
+	}
+
+	responderJSON(w, http.StatusOK, converterUsuario(usuario))
+}
+```
+
+Funciona, mas toda rota protegida (criar feed, inscrever-se, listar posts) precisaria repetir as mesmas dez linhas. Repetição de código de segurança é pior que repetição comum: basta uma cópia esquecer um `return` para a rota responder sem autenticar.
+
+`r.Context()` merece atenção. Cada requisição tem um `context.Context` que é cancelado quando o cliente desiste ou a conexão cai. Passá-lo para a query permite ao driver abandonar o trabalho de quem já foi embora. Use sempre o contexto da requisição dentro de handlers; o capítulo de `context` do Nível 2 aprofunda o assunto.
+
+## Middleware com closure: handlerAutenticado
+
+A ideia é separar "descobrir quem é o usuário" de "fazer o trabalho da rota". Primeiro, um tipo para handlers que já recebem o usuário:
+
+```go
+// middleware_auth.go
+package main
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/seu-usuario/agregador/internal/auth"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+type handlerAutenticado func(http.ResponseWriter, *http.Request, database.Usuario)
+
+func (apiCfg *apiConfig) middlewareAuth(handler handlerAutenticado) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		chave, err := auth.ObterChaveAPI(r.Header)
+		if err != nil {
+			w.Header().Set("WWW-Authenticate", "ApiKey")
+			responderErro(w, http.StatusUnauthorized, fmt.Sprintf("erro de autenticação: %v", err))
+			return
+		}
+
+		usuario, err := apiCfg.DB.ObterUsuarioPorChaveAPI(r.Context(), chave)
+		if errors.Is(err, sql.ErrNoRows) {
+			responderErro(w, http.StatusUnauthorized, "chave de API inválida")
+			return
+		}
+		if err != nil {
+			responderErro(w, http.StatusInternalServerError, "não foi possível verificar a chave de API")
+			return
+		}
+
+		handler(w, r, usuario)
+	}
+}
+```
+
+`handlerAutenticado` tem três parâmetros, então não é um `http.HandlerFunc` e o chi não o aceita. O `middlewareAuth` faz a ponte: recebe um `handlerAutenticado` e devolve uma função anônima com a assinatura padrão `func(http.ResponseWriter, *http.Request)`. Essa função anônima é uma **closure**: ela captura `handler` e `apiCfg` do escopo em que nasceu e os usa a cada requisição, muito depois de `middlewareAuth` ter retornado. É o mesmo mecanismo do capítulo de closures, agora resolvendo um problema real.
+
+A separação entre `sql.ErrNoRows` e os demais erros é importante. "Nenhuma linha com essa chave" é culpa do cliente (401). "Banco fora do ar" é culpa do servidor (500), e responder 401 nesse caso faria o cliente descartar uma chave válida.
+
+Com o middleware, o handler fica com uma linha:
+
+```go
+// handler_usuario.go
+func (apiCfg *apiConfig) handlerObterUsuario(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+	responderJSON(w, http.StatusOK, converterUsuario(usuario))
+}
+```
+
+<Callout type="tip" title="401 ou 403?">
+401 Unauthorized significa "não sei quem você é": credencial ausente, malformada ou desconhecida. 403 Forbidden significa "sei quem você é, e você não pode fazer isso". Um header sem chave é 401; um usuário autenticado tentando apagar a inscrição de outro seria 403 (ou 404, para não revelar que o recurso existe). 400 fica para corpo ou parâmetro inválido, e 500 para falhas do servidor.
+</Callout>
+
+## Ligando a rota
+
+Mesmo caminho, método diferente: `POST /v1/usuarios` cria, `GET /v1/usuarios` lê o usuário autenticado.
+
+```go
+// main.go (trecho das rotas)
+v1Router := chi.NewRouter()
+v1Router.Get("/healthz", handlerProntidao)
+v1Router.Get("/err", handlerErro)
+v1Router.Post("/usuarios", apiCfg.handlerCriarUsuario)
+v1Router.Get("/usuarios", apiCfg.middlewareAuth(apiCfg.handlerObterUsuario))
+
+roteador.Mount("/v1", v1Router)
+```
+
+`apiCfg.handlerObterUsuario` sem parênteses é um **method value**: uma função já presa ao `apiCfg`, com a assinatura de `handlerAutenticado`. O middleware a recebe e devolve o `http.HandlerFunc` que o chi registra. A conversão acontece uma vez, na montagem das rotas, e não a cada requisição.
+
+Se você preferir a biblioteca padrão, o `http.ServeMux` do Go 1.22 ou mais recente aceita o mesmo desenho: `mux.Handle("GET /v1/usuarios", apiCfg.middlewareAuth(apiCfg.handlerObterUsuario))`.
+
+## Testando com curl
+
+```bash
+go build -o agregador && ./agregador
+
+curl -s -X POST localhost:8080/v1/usuarios -d '{"nome": "Ana"}'
+# {"id":"0c7f...","criado_em":"...","atualizado_em":"...","nome":"Ana","chave_api":"9f2c4e..."}
+
+curl -s localhost:8080/v1/usuarios -H "Authorization: ApiKey 9f2c4e..."
+# {"id":"0c7f...", ..., "nome":"Ana", ...}
+
+curl -s -i localhost:8080/v1/usuarios
+# HTTP/1.1 401 Unauthorized
+# {"erro":"erro de autenticação: nenhuma informação de autenticação enviada"}
+
+curl -s -i localhost:8080/v1/usuarios -H "Authorization: ApiKey errada"
+# HTTP/1.1 401 Unauthorized
+# {"erro":"chave de API inválida"}
+```
+
+Teste sempre os caminhos de falha. Uma rota que responde 200 com chave errada é um bug de segurança que nenhum teste do caminho feliz encontra.
+
+<Callout type="warning" title="Chave de API não vai para a URL">
+Evite aceitar a chave como query string (`?chave_api=...`). URLs ficam gravadas em logs de acesso, proxies, histórico do navegador e no header `Referer`. Headers também podem vazar, mas não são registrados por padrão. E nunca logue o valor do header `Authorization` no seu middleware de log.
+</Callout>
+
+## Outro formato de middleware: func(http.Handler) http.Handler
+
+O ecossistema Go tem um formato canônico de middleware: `func(http.Handler) http.Handler`. É o que o chi espera em `roteador.Use(...)`, e o usuário viaja dentro do contexto da requisição com `context.WithValue`. O `handlerAutenticado` escolhe outro caminho: o usuário vira um parâmetro tipado. As vantagens são o compilador garantir que o handler recebe um usuário e a ausência de type assertion para tirá-lo do contexto. A desvantagem é não compor com middlewares de terceiros. Para uma API pequena, a assinatura explícita é mais clara; o capítulo de arquitetura revisita a escolha.
+
+## O que esta versão ainda não faz
+
+O `agregador` sabe quem é cada usuário, mas ainda não tem nada para ele fazer: não há feeds, nem inscrições, nem posts. A chave fica em texto puro no banco, não expira e não pode ser revogada sem SQL manual. O próximo capítulo usa o `middlewareAuth` em quatro rotas novas, cria as tabelas `feeds` e `inscricoes` com chaves estrangeiras e mostra como modelar relacionamentos muitos-para-muitos.
+
+## Na entrevista
+
+**Por que não editar uma migração que já foi aplicada?** Porque a ferramenta registra quais versões rodaram e não as executa de novo. Editar a antiga deixa bancos diferentes com esquemas diferentes sem nenhum aviso. Mudança nova é migração nova, com `Up` e `Down` próprios.
+
+**O que é um middleware em Go?** Uma função que envolve um handler e devolve outro, executando lógica antes ou depois dele (autenticação, log, CORS). Funciona por closure: a função devolvida captura o handler original e o chama quando apropriado.
+
+**Qual a diferença entre 401 e 403?** 401 indica que o cliente não se identificou de forma válida; 403 indica que ele se identificou, mas não tem permissão. Responder 401 para falha de banco é errado: isso é 500.
+
+**Por que passar `r.Context()` para as queries?** Para que o trabalho no banco seja cancelado quando o cliente desiste da requisição ou o servidor impõe um prazo. Sem isso, consultas continuam rodando para ninguém.
+
+**Quais os riscos de autenticar só com chave de API?** Ela não expira, dá acesso total a quem a obtém e, se guardada em texto puro, vaza junto com qualquer backup do banco. Mitigações: guardar apenas o hash, permitir rotação, nunca logar, trafegar só por HTTPS.
+
+## Pratique
+
+1. Aplique a migração 002, rode `sqlc generate` e confira em `internal/database/models.go` o campo novo. Depois rode `goose down` e `goose up` e observe que as chaves mudam.
+2. Crie dois usuários, chame `GET /v1/usuarios` com a chave de cada um e confirme que cada resposta traz o usuário certo. Teste também o header `authorization: apikey ...` em minúsculas e explique o resultado.
+3. Faça `ObterChaveAPI` aceitar o esquema `ApiKey` sem diferenciar maiúsculas (`strings.EqualFold`). Decida se isso é desejável e justifique.
+4. Escreva uma versão do middleware no formato `func(http.Handler) http.Handler` que guarda o usuário no contexto com uma chave de tipo próprio (`type chaveContexto struct{}`), e compare os dois handlers lado a lado.
+5. Acrescente a rota `POST /v1/usuarios/chave` (autenticada) que gera uma nova chave para o usuário com uma query `RenovarChaveAPI` e devolve o usuário atualizado.
+
+<Quiz question="Por que a migração 002 precisa de um DEFAULT para a coluna chave_api?" options={["Porque o sqlc exige DEFAULT em toda coluna nova","Porque a tabela já tem linhas e a coluna é NOT NULL e UNIQUE, então cada linha existente precisa receber um valor próprio","Porque o goose não aplica ALTER TABLE sem DEFAULT","Porque VARCHAR(64) não aceita NULL"]} answer={1} explanation="Sem padrão, o banco preencheria as linhas existentes com NULL e violaria o NOT NULL. Um padrão volátil como random() é avaliado por linha, gerando chaves diferentes." />
+
+<Quiz question="O que o middlewareAuth devolve?" options={["Um database.Usuario","Um handlerAutenticado","Um http.HandlerFunc que autentica e depois chama o handler recebido","Um erro quando a chave é inválida"]} answer={2} explanation="Ele recebe um handlerAutenticado e devolve uma closure com a assinatura padrão de handler HTTP, que o chi consegue registrar." />
+
+<Quiz question="A consulta do usuário pela chave falhou porque o banco está fora do ar. Qual status a API deve devolver?" options={["400 Bad Request","401 Unauthorized","404 Not Found","500 Internal Server Error"]} answer={3} explanation="A falha é do servidor, não do cliente. 401 levaria o cliente a achar que a chave é inválida. Distinga sql.ErrNoRows dos demais erros." />
+
+## Base no CodeForge
+
+- [Go: PostgreSQL com goose e sqlc](/learn/carreira-go/go-postgresql-goose-sqlc): a migração 001, o `sqlc.yaml` e a query `CriarUsuario` que este capítulo estende.
+- [Go: Funções de primeira classe, closures e defer](/learn/carreira-go/go-funcoes-avancadas-closures-defer): o mecanismo por trás do middleware.
+- [Autenticação e autorização](/learn/system-design/autenticacao-autorizacao): chaves de API, sessões e tokens comparados.
+- [Armazenamento de senhas](/learn/system-design/armazenamento-de-senhas): por que segredos se guardam como hash.
+- [HTTP/1.1](/learn/redes/http-1): headers, códigos de status e a semântica de cada método.
+
+## Referências
+
+- [Pacote net/http](https://pkg.go.dev/net/http)
+- [goose: migrações em Go e SQL](https://pressly.github.io/goose/)
+- [sqlc: configuração e renomeação de campos](https://docs.sqlc.dev/en/latest/reference/config.html)
+- [chi: roteador e middlewares](https://go-chi.io/)
+- [PostgreSQL: ALTER TABLE](https://www.postgresql.org/docs/17/sql-altertable.html)

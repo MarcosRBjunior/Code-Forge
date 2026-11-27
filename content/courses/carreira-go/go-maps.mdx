@@ -1,0 +1,332 @@
+---
+title: "Go: Maps"
+kind: lesson
+---
+
+Boa parte das perguntas que um back-end responde começa com "dado este identificador": qual usuário tem esta chave de API, quais posts vieram deste feed, quantas vezes esta palavra apareceu. Resolver isso percorrendo um slice funciona com dez itens e vira gargalo com dez mil, porque cada busca custa uma passada pela lista inteira. A estrutura certa para busca por chave é a tabela hash, que em Go se chama **map**.
+
+O `agregador` passa a usar maps em quatro lugares: agrupar os posts por feed com `map[string][]Post`, contar as palavras mais frequentes nos títulos, eliminar posts repetidos com um conjunto e localizar um usuário pela chave de API. No caminho aparecem as armadilhas que derrubam programas Go em produção: escrever num map nil, contar com uma ordem de iteração que não existe e acessar o mesmo map de duas goroutines.
+
+**Você vai aprender:**
+
+- Criar maps com `make` e com literal, inserir, ler, apagar e medir com `len`
+- Distinguir chave ausente de valor zero com a forma `v, ok := m[k]`
+- Quais tipos podem ser chave, e quando usar uma struct como chave composta em vez de maps aninhados
+- Por que a ordem de iteração é aleatória e como produzir saída ordenada com `slices.Sorted(maps.Keys(m))`
+- Usar maps como contadores, agrupadores e conjuntos
+
+## Criar, ler, escrever e apagar
+
+O tipo `map[K]V` associa chaves do tipo `K` a valores do tipo `V`. Cada chave aparece no máximo uma vez: escrever numa chave existente substitui o valor.
+
+```go
+// exemplos/maps.go
+seguidores := make(map[string]int) // map vazio, pronto para uso
+seguidores["https://go.dev/blog/feed.atom"] = 120
+seguidores["https://blog.rust-lang.org/feed.xml"] = 80
+
+// literal: útil quando os dados são conhecidos
+idiomas := map[string]string{
+	"go.dev":    "en",
+	"rust.blog": "en",
+	"dev.br":    "pt",
+}
+
+fmt.Println(len(seguidores))                            // 2
+fmt.Println(seguidores["https://go.dev/blog/feed.atom"]) // 120
+
+delete(idiomas, "rust.blog") // apagar chave inexistente não é erro
+clear(seguidores)            // Go 1.21+: remove todas as chaves
+```
+
+Ler uma chave que não existe **não é erro**: devolve o valor zero do tipo (`0`, `""`, `false`, `nil`). Isso é conveniente para contadores, mas ambíguo quando o zero é um valor legítimo. Um feed com zero seguidores e um feed que não existe dariam o mesmo `0`. A forma com dois valores, chamada de **comma ok**, resolve:
+
+```go
+// exemplos/maps.go
+total, ok := seguidores[url]
+if !ok {
+	fmt.Println("feed não cadastrado:", url)
+	return
+}
+fmt.Println("seguidores:", total)
+```
+
+O segundo valor indica se a chave existe, não se o valor é zero. É comum combiná-lo com o `if` de inicialização: `if _, ok := m[k]; !ok { ... }`.
+
+## Por que é rápido
+
+Um map é uma tabela hash: a chave passa por uma função de hash que aponta direto para o lugar onde o valor está. Busca, inserção e remoção custam O(1) em média, contra O(n) de procurar num slice. Desde o Go 1.24, a implementação interna usa o desenho "Swiss table", mais rápido e mais econômico em memória, sem mudança nenhuma na forma de usar.
+
+A busca rápida tem um custo de flexibilidade: o map não guarda ordem de inserção nem ordem de chaves.
+
+## Usuários por chave de API
+
+O caso mais direto no `agregador` é localizar o usuário que fez uma chamada. Mais adiante, essa busca vai ser uma consulta ao banco (`ObterUsuarioPorChaveAPI`); por enquanto, um map em memória faz o mesmo papel:
+
+```go
+// usuarios.go
+package main
+
+import "errors"
+
+func usuariosDeExemplo() map[string]Usuario {
+	return map[string]Usuario{
+		"chave-da-ana":   {Nome: "Ana", ChaveAPI: "chave-da-ana"},
+		"chave-do-bruno": {Nome: "Bruno", ChaveAPI: "chave-do-bruno"},
+	}
+}
+
+func usuarioPorChave(usuarios map[string]Usuario, chave string) (Usuario, error) {
+	u, ok := usuarios[chave]
+	if !ok {
+		return Usuario{}, errors.New("chave de API desconhecida")
+	}
+	return u, nil
+}
+```
+
+No literal de um map de structs, o tipo do valor pode ser omitido (`{Nome: "Ana", ...}` em vez de `Usuario{Nome: "Ana", ...}`), porque o compilador já sabe qual é.
+
+## Agrupar posts por feed
+
+```go
+// posts.go
+// agruparPorFeed devolve os posts de cada feed, indexados pela URL do feed.
+func agruparPorFeed(posts []Post) map[string][]Post {
+	porFeed := make(map[string][]Post)
+	for _, p := range posts {
+		porFeed[p.FeedURL] = append(porFeed[p.FeedURL], p)
+	}
+	return porFeed
+}
+```
+
+Esse laço de uma linha funciona por causa de duas regras que você já conhece: ler uma chave ausente devolve o valor zero, que para `[]Post` é o slice nil; e `append` em slice nil funciona. Não é preciso testar se a chave existe antes.
+
+## Contar palavras
+
+Contadores são o uso mais comum de `map[K]int`, e de novo o valor zero faz o trabalho:
+
+```go
+// palavras.go
+package main
+
+import (
+	"cmp"
+	"slices"
+	"strings"
+)
+
+// palavrasDe quebra o título em palavras minúsculas, sem pontuação,
+// ignorando as muito curtas.
+func palavrasDe(titulo string) []string {
+	var palavras []string
+	for _, w := range strings.Fields(strings.ToLower(titulo)) {
+		w = strings.Trim(w, ".,;:!?\"'()[]")
+		if len([]rune(w)) < 4 {
+			continue
+		}
+		palavras = append(palavras, w)
+	}
+	return palavras
+}
+
+func contarPalavras(posts []Post) map[string]int {
+	contagem := make(map[string]int)
+	for _, p := range posts {
+		for _, w := range palavrasDe(p.Titulo) {
+			contagem[w]++ // chave ausente vale 0, então começa em 1
+		}
+	}
+	return contagem
+}
+
+type contagemPalavra struct {
+	Palavra string
+	Total   int
+}
+
+// topPalavras devolve as n palavras mais frequentes, da maior para a menor
+// contagem, com empate resolvido em ordem alfabética.
+func topPalavras(contagem map[string]int, n int) []contagemPalavra {
+	lista := make([]contagemPalavra, 0, len(contagem))
+	for w, total := range contagem {
+		lista = append(lista, contagemPalavra{Palavra: w, Total: total})
+	}
+	slices.SortFunc(lista, func(a, b contagemPalavra) int {
+		if c := cmp.Compare(b.Total, a.Total); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Palavra, b.Palavra)
+	})
+	return lista[:max(0, min(n, len(lista)))]
+}
+```
+
+`len([]rune(w))` conta caracteres, não bytes: em UTF-8, "ação" tem 4 caracteres e 6 bytes. O critério de desempate na ordenação não é detalhe: sem ele, duas palavras com a mesma contagem podem sair em ordens diferentes a cada execução, porque vêm de um map.
+
+<Callout type="warning" title="A ordem de iteração de um map é aleatória">
+`for k, v := range m` não segue a ordem de inserção nem a ordem alfabética, e o runtime embaralha o ponto de partida de propósito a cada laço, para que ninguém dependa dela. Teste que compara a saída de um `range` sobre map com uma string fixa passa às vezes e falha às vezes. Quando a ordem importa, extraia as chaves e ordene: `for _, k := range slices.Sorted(maps.Keys(m))` (Go 1.23+, pacotes `maps` e `slices`).
+</Callout>
+
+## Conjunto: posts sem repetição
+
+Go não tem tipo "conjunto"; o idioma é um map cujo valor não importa. Com `struct{}` como valor, que ocupa zero bytes, o map guarda só as chaves:
+
+```go
+// posts.go
+// semRepetidos mantém só a primeira ocorrência de cada URL de post.
+func semRepetidos(posts []Post) []Post {
+	vistos := make(map[string]struct{}, len(posts))
+	resultado := make([]Post, 0, len(posts))
+	for _, p := range posts {
+		if _, ok := vistos[p.URL]; ok {
+			continue
+		}
+		vistos[p.URL] = struct{}{}
+		resultado = append(resultado, p)
+	}
+	return resultado
+}
+```
+
+O segundo argumento de `make` é uma dica de capacidade: o map já nasce com espaço para aquela quantidade de chaves e evita crescer aos poucos. Compare com a versão do capítulo anterior que usava `slices.ContainsFunc`: aquela custa O(n²), esta O(n). Com 50 mil posts, a diferença é de segundos para milissegundos. Esse é o mesmo problema que o banco vai resolver mais adiante com `url TEXT UNIQUE` na tabela `posts`.
+
+## Maps são passados como referência
+
+Um valor de map é, por baixo, um ponteiro para a estrutura interna. Passar um map para uma função não copia os dados: a função altera o mesmo map que quem chamou enxerga.
+
+```go
+// usuarios.go
+// revogar remove a chave do mapa de usuários; quem chamou vê a remoção.
+func revogar(usuarios map[string]Usuario, chave string) bool {
+	if _, ok := usuarios[chave]; !ok {
+		return false
+	}
+	delete(usuarios, chave)
+	return true
+}
+```
+
+Isso vale também para atribuição: `copia := usuarios` não copia nada, as duas variáveis apontam para o mesmo map. Para uma cópia de verdade, use `maps.Clone(usuarios)`.
+
+<Callout type="warning" title="Escrever em map nil causa panic">
+O valor zero de um map é nil. Ler de um map nil é permitido (devolve zero), mas escrever derruba o programa com `panic: assignment to entry in nil map`. O caso típico é um campo de struct do tipo map que ninguém inicializou: `var c Cache; c.itens["x"] = 1`. Inicialize com `make` no construtor da struct, ou antes da primeira escrita.
+</Callout>
+
+## Quais tipos podem ser chave
+
+A chave precisa ser **comparável** com `==`: números, strings, booleanos, ponteiros, channels, arrays e structs cujos campos sejam todos comparáveis. Slices, maps e funções não são comparáveis e não podem ser chave; o compilador recusa `map[[]string]int`. Valores, por outro lado, podem ser de qualquer tipo.
+
+Quando a chave é naturalmente composta, como "feed e dia", existem duas saídas. A primeira são maps aninhados:
+
+```go
+// palavras.go
+// palavrasPorFeed conta palavras separadamente para cada feed.
+func palavrasPorFeed(posts []Post) map[string]map[string]int {
+	resultado := make(map[string]map[string]int)
+	for _, p := range posts {
+		interno, ok := resultado[p.FeedURL]
+		if !ok {
+			interno = make(map[string]int) // o map interno também precisa existir
+			resultado[p.FeedURL] = interno
+		}
+		for _, w := range palavrasDe(p.Titulo) {
+			interno[w]++
+		}
+	}
+	return resultado
+}
+```
+
+Cada nível exige verificar e inicializar o map interno; esquecer essa etapa é o panic do map nil de novo. A segunda saída é uma struct como chave, que costuma ser mais simples quando você só precisa do par:
+
+```go
+// posts.go
+type chaveFeedDia struct {
+	FeedURL string
+	Dia     string // formato 2006-01-02
+}
+
+func contarPorFeedEDia(posts []Post) map[chaveFeedDia]int {
+	contagem := make(map[chaveFeedDia]int)
+	for _, p := range posts {
+		k := chaveFeedDia{FeedURL: p.FeedURL, Dia: p.PublicadoEm.Format(time.DateOnly)}
+		contagem[k]++
+	}
+	return contagem
+}
+```
+
+Um só map, sem inicialização em níveis. Use maps aninhados quando você precisa listar tudo de um nível (todas as palavras de um feed); use struct como chave quando acessa sempre pelo par completo. Repare que o dia virou string: `time.Time` é comparável, mas o `==` considera também o fuso e a leitura de relógio monotônico, e dois instantes iguais podem gerar chaves diferentes.
+
+## Struct como valor não é endereçável
+
+Um detalhe que pega todo mundo uma vez:
+
+```go
+// exemplos/maps.go
+feeds := map[string]Feed{
+	"https://go.dev/blog/feed.atom": {Nome: "Go Blog", URL: "https://go.dev/blog/feed.atom"},
+}
+
+// feeds["https://go.dev/blog/feed.atom"].Seguidores++
+// erro de compilação: cannot assign to struct field ... in map
+
+f := feeds["https://go.dev/blog/feed.atom"]
+f.Seguidores++ // altera a cópia
+feeds["https://go.dev/blog/feed.atom"] = f // grava a cópia de volta
+```
+
+O valor dentro do map pode mudar de lugar quando o map cresce, então Go não deixa você obter o endereço dele nem alterar um campo no lugar. Ou você lê, altera e grava de volta, ou guarda ponteiros (`map[string]*Feed`), que o capítulo de ponteiros explica.
+
+<Callout type="warning" title="Map não é seguro para uso concorrente">
+Duas goroutines escrevendo no mesmo map, ou uma escrevendo e outra lendo, derrubam o programa com `fatal error: concurrent map writes`. Não é um panic que se possa recuperar: o processo morre. Quando o scraper do `agregador` rodar em paralelo, todo map compartilhado vai precisar de um `sync.Mutex`, assunto do capítulo sobre o pacote `sync`.
+</Callout>
+
+Apagar chaves durante um `range` sobre o mesmo map é permitido e seguro: a chave apagada simplesmente não aparece depois. Inserir durante o `range` também é permitido, mas a chave nova pode ou não ser visitada.
+
+## O que esta versão ainda não faz
+
+Os filtros do `agregador` estão espalhados em funções fixas: uma para posts recentes, outra para termos bloqueados, outra para repetidos. Combinar critérios ("recentes, de um feed, sem termos bloqueados") exige escrever uma função nova para cada combinação. O próximo capítulo trata funções como valores: filtros que se compõem, closures que guardam estado e o `defer` para medir quanto cada operação leva.
+
+## Na entrevista
+
+**Como saber se uma chave existe num map?** Com a forma de dois valores, `v, ok := m[k]`. Só `m[k]` devolve o valor zero quando a chave não existe, o que é indistinguível de uma chave com valor zero.
+
+**O que acontece ao escrever num map nil?** Panic em tempo de execução. Ler, `len`, `delete` e `range` funcionam num map nil; só a escrita falha. Inicialize com `make` ou literal antes de escrever.
+
+**Por que slices não podem ser chave de map?** Porque não são comparáveis com `==`: a igualdade de slices exigiria comparar elemento a elemento e o conteúdo pode mudar depois de inserido. Arrays e structs de campos comparáveis podem ser chave.
+
+**A iteração de um map tem ordem garantida?** Não. A ordem é indefinida e o runtime a randomiza de propósito. Para saída determinística, extraia as chaves, ordene e itere sobre o slice ordenado.
+
+**Maps são seguros para uso concorrente?** Não. Escritas concorrentes causam erro fatal. Proteja com `sync.Mutex` ou `sync.RWMutex`; `sync.Map` existe para casos específicos, como chaves escritas uma vez e lidas muitas.
+
+## Pratique
+
+1. Acrescente ao prompt o comando `feeds`, que mostra cada feed com a quantidade de posts, usando `agruparPorFeed` e ordenando as URLs com `slices.Sorted(maps.Keys(...))`.
+2. Acrescente o comando `palavras`, que mostra as 10 palavras mais frequentes nos títulos. Crie uma lista de palavras ignoradas (artigos, preposições) como `map[string]struct{}`.
+3. Reescreva `juntarSemRepetir` do capítulo anterior com um map e meça as duas versões com 50 mil posts gerados num laço, usando `time.Now()` e `time.Since`.
+4. Escreva um teste mental: o que imprime `var m map[string][]Post; m["x"] = append(m["x"], Post{})`? Rode e confira. Corrija o código.
+5. Troque `palavrasPorFeed` por uma versão com `map[chavePalavra]int`, em que `chavePalavra` tem `FeedURL` e `Palavra`. Qual versão facilita listar "todas as palavras do feed X"?
+
+<Quiz question="O que v, ok := m['x'] devolve quando a chave 'x' não existe num map[string]int?" options={["0 e false","Panic","0 e true","nil e false"]} answer={0} explanation="Chave ausente devolve o valor zero do tipo do valor (0 para int) e ok igual a false. Panic só ocorre ao escrever num map nil." />
+
+<Quiz question="Qual destes tipos NÃO pode ser chave de map?" options={["[16]byte","struct com dois campos string","[]string","*Feed"]} answer={2} explanation="Slices não são comparáveis com ==, então não podem ser chave. Arrays, structs de campos comparáveis e ponteiros podem." />
+
+<Quiz question="Por que feeds[url].Seguidores++ não compila quando feeds é map[string]Feed?" options={["Porque Seguidores é int","Porque valores de map não são endereçáveis: o map pode mover os valores ao crescer","Porque maps são imutáveis","Porque falta inicializar o map"]} answer={1} explanation="Go não permite alterar um campo de uma struct guardada como valor de map. É preciso ler, alterar a cópia e gravar de volta, ou guardar ponteiros no map." />
+
+## Base no CodeForge
+
+- [Mapas em Go](/learn/go/mapas): sintaxe e operações com mais exemplos.
+- [Go: Arrays e slices](/learn/carreira-go/go-arrays-slices): o capítulo anterior, cujo `append` em slice nil o agrupamento por feed aproveita.
+- [Go: Funções de primeira classe, closures e defer](/learn/carreira-go/go-funcoes-avancadas-closures-defer): o próximo capítulo.
+- [Condições de corrida](/learn/concorrencia/condicoes-de-corrida): por que um map compartilhado entre goroutines precisa de proteção.
+- [Índices no banco](/learn/sql/indices): a mesma ideia de busca por chave, quando os dados estiverem no PostgreSQL.
+
+## Referências
+
+- [Go maps in action](https://go.dev/blog/maps)
+- [Pacote maps](https://pkg.go.dev/maps)
+- [Effective Go: Maps](https://go.dev/doc/effective_go#maps)
+- [Faster Go maps with Swiss Tables](https://go.dev/blog/swisstable)

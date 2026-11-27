@@ -1,0 +1,422 @@
+---
+title: "Go: Erros como valores"
+kind: lesson
+---
+
+Em produção, o caminho feliz é a menor parte do código. Feeds saem do ar, arquivos somem, usuários digitam URLs com espaço, o banco recusa uma linha duplicada. Um back-end confiável é, em boa medida, um programa que sabe exatamente onde cada coisa pode falhar e o que fazer em cada caso. Linguagens com exceções escondem esses pontos: olhando uma chamada, você não sabe se ela pode lançar algo. Go escolheu o caminho oposto, e cada falha possível está escrita na assinatura da função, como um valor que você recebe e precisa decidir o que fazer com ele.
+
+O `agregador` chega a este capítulo com erros que são só texto: dá para imprimi-los, mas não para perguntar qual URL foi recusada ou distinguir um feed inválido de um arquivo ausente. Aqui ele ganha um erro personalizado, `ErroFeedInvalido`, que carrega a URL e o motivo, e um erro sentinela, `ErrFonteVazia`, que separa "a fonte ainda não tem posts" de "a fonte falhou". O `main` passa a reagir de forma diferente a cada caso e a encerrar com código de saída diferente de zero quando o erro é fatal.
+
+**Você vai aprender:**
+
+- Por que Go trata erros como valores e como isso se compara a `try`/`catch`
+- O que é a interface `error` e o padrão `if err != nil` com retorno antecipado
+- Criar erros com `errors.New` e `fmt.Errorf`, com mensagens que ajudam a depurar
+- Definir erros sentinela e tipos de erro personalizados com dados estruturados
+- Inspecionar o tipo de um erro com type assertion e evitar a armadilha do ponteiro nil dentro de uma interface
+- Decidir onde tratar, onde propagar e quando um erro deve encerrar o programa
+
+## try/catch contra erros como valores
+
+Em JavaScript, Python ou Java, uma função que falha **lança** uma exceção, que sobe pela pilha até um `catch`:
+
+```javascript
+// exemplo em JavaScript
+try {
+  const usuario = obterUsuario(id);
+  const perfil = obterPerfil(usuario.id);
+  mostrar(perfil);
+} catch (erro) {
+  console.log(erro);
+}
+```
+
+Três problemas aparecem com o tempo. Olhando `obterUsuario`, nada diz que ela pode falhar: você descobre lendo o código dela ou quando a exceção estoura. Os dois erros caem no mesmo `catch`, e tratá-los de forma diferente exige `try` aninhados, porque `usuario` só existe dentro do primeiro bloco. E qualquer linha dentro do `try` pode ser a que falhou, o que é ótimo para escrever rápido e ruim para revisar.
+
+Em Go, a mesma lógica:
+
+```go
+// exemplo
+usuario, err := obterUsuario(id)
+if err != nil {
+	return fmt.Errorf("obtendo usuário %d: %w", id, err)
+}
+
+perfil, err := obterPerfil(usuario.ID)
+if err != nil {
+	return fmt.Errorf("obtendo perfil do usuário %d: %w", usuario.ID, err)
+}
+
+mostrar(perfil)
+```
+
+A assinatura `func obterUsuario(id int) (Usuario, error)` avisa, antes de qualquer leitura do corpo, que a função pode falhar. Cada erro é tratado na linha seguinte à chamada que o produziu, com uma mensagem própria. Não existe fluxo escondido: o programa só sai do caminho normal onde está escrito `return`.
+
+O preço é a repetição de `if err != nil`, a crítica mais comum à linguagem. Na prática, ela vira uma vantagem na revisão de código: cada ponto de falha está visível, e esquecer de tratar um erro salta aos olhos.
+
+## A interface error
+
+O tipo `error` é uma interface embutida na linguagem, com um único método:
+
+```go
+// da linguagem
+type error interface {
+	Error() string
+}
+```
+
+Qualquer tipo com `Error() string` é um erro. Um valor `error` igual a `nil` significa que nada deu errado; diferente de `nil`, ele descreve o que deu errado. Toda a mecânica de erros de Go é construída sobre essas duas regras e sobre a convenção do erro como último valor de retorno, que você viu no capítulo de funções.
+
+```go
+// exemplo
+seguidores, err := strconv.Atoi("23O") // a letra O no lugar do zero
+if err != nil {
+	fmt.Println(err) // strconv.Atoi: parsing "23O": invalid syntax
+	return
+}
+fmt.Println(seguidores + 1)
+```
+
+As regras do padrão:
+
+- **Teste o erro imediatamente**, na linha seguinte à chamada, antes de usar qualquer outro valor devolvido.
+- **Quando `err != nil`, não use os outros valores.** Por convenção, eles são valores zero sem significado. As raras exceções, como `Read` devolvendo bytes lidos junto com `io.EOF`, são documentadas.
+- **Ao devolver um erro, devolva valores zero no resto**: `return Feed{}, err`, `return nil, err`, `return 0, err`.
+- **O caminho feliz fica sem indentação.** O tratamento do erro é uma guard clause que retorna; o código que continua depois do `if` é o que roda quando tudo deu certo.
+
+## Criando erros
+
+Para um erro simples, com mensagem fixa, use `errors.New`. Para incluir dados na mensagem, `fmt.Errorf`, que formata como o `Sprintf`:
+
+```go
+// exemplo
+if limite <= 0 {
+	return nil, errors.New("o limite deve ser positivo")
+}
+if limite > 100 {
+	return nil, fmt.Errorf("limite %d acima do máximo de 100", limite)
+}
+```
+
+As mensagens seguem uma convenção: começam com letra minúscula, não terminam com ponto e não incluem quebra de linha. O motivo é que erros são encadeados. Quando uma função acrescenta contexto ao erro de outra, a mensagem final é uma frase única, lida da operação mais externa para a causa:
+
+```text
+carregando arquivo nao-existe.json: open nao-existe.json: no such file or directory
+```
+
+O verbo `%w` do `fmt.Errorf` faz esse encadeamento preservando o erro original, que continua disponível para inspeção por quem estiver acima. Use `%w` ao propagar um erro com contexto; o Nível 2 mostra como desembrulhar a cadeia com `errors.Is` e `errors.As` para transformar erros do banco em respostas HTTP 404 e 409.
+
+Bons textos de erro respondem: **o que** estava sendo feito e **com qual dado**. "erro ao processar" não ajuda ninguém às três da manhã; "decodificando posts.json: invalid character '}' looking for beginning of value" leva direto ao problema.
+
+## Erros sentinela
+
+Às vezes quem chama precisa reconhecer um erro específico para reagir de forma diferente. Um **erro sentinela** é uma variável de pacote criada uma vez e comparada pela identidade:
+
+```go
+// erros.go (trecho)
+// ErrFonteVazia indica que a fonte respondeu, mas ainda não tem posts.
+var ErrFonteVazia = errors.New("a fonte não tem posts")
+```
+
+```go
+// exemplo
+posts, err := carregarPosts(f)
+if err == ErrFonteVazia {
+	fmt.Println("nada novo por enquanto") // situação normal, não é falha
+	return
+}
+if err != nil {
+	return err
+}
+```
+
+O nome começa com `Err` por convenção. A biblioteca padrão tem vários: `io.EOF` (fim da leitura, que não é exatamente uma falha), `sql.ErrNoRows` (consulta sem resultado), `os.ErrNotExist`. Exportar um sentinela torna-o parte da API do pacote: quem chama passa a depender dele, então crie só os que alguém realmente precisa distinguir.
+
+<Callout type="note" title="== deixa de funcionar quando o erro é embrulhado">
+Se alguém no meio do caminho fizer `fmt.Errorf("carregando: %w", ErrFonteVazia)`, o erro que chega lá em cima é outro valor, e `err == ErrFonteVazia` dá falso. A forma robusta é `errors.Is(err, ErrFonteVazia)`, que percorre a cadeia de erros embrulhados. Neste capítulo o `agregador` devolve o sentinela sem embrulhar e compara com `==`; no capítulo de erros avançados do Nível 2 toda comparação passa a usar `errors.Is` e `errors.As`.
+</Callout>
+
+## Erros personalizados
+
+Um sentinela diz **qual** erro aconteceu, mas não carrega dados. Quando quem chama precisa de detalhes (qual URL, qual campo, qual limite), crie um tipo que satisfaça `error`:
+
+```go
+// erros.go (trecho)
+// ErroFeedInvalido indica que os dados de um feed não passaram na validação.
+type ErroFeedInvalido struct {
+	URL    string
+	Motivo string
+}
+
+func (e ErroFeedInvalido) Error() string {
+	return fmt.Sprintf("feed inválido %q: %s", e.URL, e.Motivo)
+}
+```
+
+Como `ErroFeedInvalido` tem `Error() string`, ele pode ser devolvido onde uma função promete `error`. Quem só quer imprimir, imprime, e o `fmt` chama `Error()`. Quem precisa dos dados recupera o tipo concreto com a type assertion do capítulo anterior:
+
+```go
+// exemplo
+feed, err := novoFeed(nome, urlBruta)
+if err != nil {
+	if efi, ok := err.(ErroFeedInvalido); ok {
+		fmt.Printf("recusado: %q (%s)\n", efi.URL, efi.Motivo)
+		return
+	}
+	fmt.Println("erro inesperado:", err)
+	return
+}
+```
+
+Em inglês, a convenção é o sufixo `Error` (`PathError`, `SyntaxError`); com identificadores em português, o `agregador` usa o prefixo `Erro`. Um tipo de erro é um tipo como qualquer outro: pode ter mais campos, mais métodos e satisfazer outras interfaces ao mesmo tempo. Na API do Nível 1, por exemplo, um erro de validação pode saber qual status HTTP devolver.
+
+<Callout type="warning" title="Ponteiro nil dentro de um error não é nil">
+Um valor de interface guarda dois dados: o tipo concreto e o valor. Ele só é `nil` quando os dois são vazios. Considere `func validar(f Feed) error { var e *ErroFeedInvalido; if f.Nome == "" { e = &ErroFeedInvalido{Motivo: "sem nome"} }; return e }`. Com o nome preenchido, `e` é um ponteiro nil, mas o `error` devolvido guarda o tipo `*ErroFeedInvalido`, e `err != nil` dá **verdadeiro**. O programa trata como falha uma validação que passou. A regra é nunca devolver uma variável de tipo concreto como `error`: escreva `return nil` explicitamente no caminho de sucesso. O capítulo de ponteiros volta a esse caso.
+</Callout>
+
+## Tratar, propagar ou encerrar
+
+Diante de um erro, uma função tem três saídas:
+
+1. **Tratar**: quando ela sabe o que fazer. `ErrFonteVazia` no relatório vira "sem posts por enquanto" e o programa segue.
+2. **Propagar com contexto**: quando quem decide é quem chamou. Devolva `fmt.Errorf("o que eu estava fazendo: %w", err)`.
+3. **Encerrar**: só no topo do programa (no `main`), quando sem aquilo nada faz sentido. Imprima em `os.Stderr` e saia com `os.Exit(1)`, para que scripts e orquestradores percebam a falha pelo código de saída.
+
+<Callout type="warning" title="Não registre e devolva o mesmo erro">
+Uma função que faz `log.Println(err)` e em seguida `return err` gera o mesmo erro duas, três, quatro vezes no log, uma por camada, e ninguém sabe qual linha é a original. Escolha: ou trata (e registra, se for o caso), ou devolve com contexto. Quem está no topo, como o handler HTTP no Nível 1, registra uma vez só, com a cadeia completa.
+</Callout>
+
+E o `panic`? Ele existe, interrompe a função atual e desce a pilha até derrubar o programa, a menos que um `recover` o capture (assunto do capítulo de closures e defer). Em Go, `panic` é reservado para situações que indicam bug no programa, como um índice fora dos limites ou um estado que nunca deveria acontecer. Arquivo ausente, URL inválida, banco fora do ar e entrada malformada são situações esperadas e viram valores `error`. Em código de servidor, um `panic` numa requisição não pode derrubar o processo inteiro.
+
+Quando uma validação encontra vários problemas de uma vez (nome vazio e URL inválida, por exemplo), `errors.Join`, do Go 1.20, junta vários erros num só. Ele aparece no Nível 2, junto com o formato de erro da API.
+
+## O agregador com erros estruturados
+
+Os erros do domínio ficam num arquivo próprio:
+
+```go
+// erros.go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrFonteVazia indica que a fonte respondeu, mas ainda não tem posts.
+var ErrFonteVazia = errors.New("a fonte não tem posts")
+
+// ErroFeedInvalido indica que os dados de um feed não passaram na validação.
+type ErroFeedInvalido struct {
+	URL    string
+	Motivo string
+}
+
+func (e ErroFeedInvalido) Error() string {
+	return fmt.Sprintf("feed inválido %q: %s", e.URL, e.Motivo)
+}
+```
+
+`validarURL` passa a devolver o erro personalizado em todas as guard clauses:
+
+```go
+// validacao.go
+package main
+
+import "strings"
+
+// validarURL confere se o texto parece o endereço de um feed e devolve a URL
+// sem espaços nas pontas e com o esquema em minúsculas.
+func validarURL(bruta string) (string, error) {
+	limpa := strings.TrimSpace(bruta)
+	if limpa == "" {
+		return "", ErroFeedInvalido{URL: bruta, Motivo: "a URL está vazia"}
+	}
+
+	esquema, resto, achou := strings.Cut(limpa, "://")
+	if !achou {
+		return "", ErroFeedInvalido{URL: bruta, Motivo: "a URL precisa começar com http:// ou https://"}
+	}
+
+	esquema = strings.ToLower(esquema)
+	if esquema != "http" && esquema != "https" {
+		return "", ErroFeedInvalido{URL: bruta, Motivo: "esquema não suportado: " + esquema}
+	}
+
+	host, _, _ := strings.Cut(resto, "/")
+	if host == "" {
+		return "", ErroFeedInvalido{URL: bruta, Motivo: "a URL não tem domínio"}
+	}
+
+	return esquema + "://" + resto, nil
+}
+```
+
+O import de `errors` sai, porque nenhuma linha o usa mais (e o compilador não deixaria esquecê-lo). Em `feed.go`, só a guard clause do nome muda dentro de `novoFeed`; o erro de `validarURL` já é um `ErroFeedInvalido` e é devolvido como veio:
+
+```go
+// feed.go (trecho de novoFeed)
+	nome = strings.TrimSpace(nome)
+	if nome == "" {
+		return Feed{}, ErroFeedInvalido{URL: urlBruta, Motivo: "o nome do feed é obrigatório"}
+	}
+```
+
+Com isso, `feed.go` também deixa de usar o pacote `errors`: remova-o dos imports. Em `fonte.go`, `FonteArquivo` acrescenta contexto ao erro de decodificação, e uma função nova, `carregarPosts`, separa fonte vazia de falha. Ela substitui `resumirFonte`, que pode ser apagada:
+
+```go
+// fonte.go (FonteArquivo.Posts e a nova carregarPosts)
+func (a FonteArquivo) Posts() ([]Post, error) {
+	dados, err := os.ReadFile(a.Caminho)
+	if err != nil {
+		return nil, err // a mensagem de os.ReadFile já inclui o caminho
+	}
+	var posts []Post
+	if err := json.Unmarshal(dados, &posts); err != nil {
+		return nil, fmt.Errorf("decodificando %s: %w", a.Caminho, err)
+	}
+	return posts, nil
+}
+
+// carregarPosts lê os posts de uma fonte e distingue fonte vazia de falha.
+func carregarPosts(f Fonte) ([]Post, error) {
+	if f == nil {
+		return nil, errors.New("nenhuma fonte informada")
+	}
+	posts, err := f.Posts()
+	if err != nil {
+		return nil, fmt.Errorf("carregando %s: %w", descreverFonte(f), err)
+	}
+	if len(posts) == 0 {
+		return nil, ErrFonteVazia
+	}
+	return posts, nil
+}
+```
+
+Acrescente `"errors"` aos imports de `fonte.go`, que agora usa `errors.New`. O `main.go` reage a cada tipo de erro:
+
+```go
+// main.go
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+const (
+	versao        = "0.6.0"
+	limitePopular = 100
+)
+
+func main() {
+	fmt.Printf("agregador %s\n\n", versao)
+
+	blog, err := novoFeed("Blog Exemplo", "https://blog.exemplo.com.br/rss.xml")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "erro fatal:", err)
+		os.Exit(1)
+	}
+	blog.Seguidores = 230
+	fmt.Println(blog)
+
+	tentarCadastrar("Arquivos", "ftp://arquivos.exemplo.com/feed.xml")
+	tentarCadastrar("", "https://sem-nome.exemplo.com/feed.xml")
+	tentarCadastrar("Outro Blog", "https://outro.exemplo.com/feed.xml")
+
+	relatar(FonteMemoria{Feed: blog, Itens: postsDeExemplo()})
+	relatar(FonteMemoria{Feed: blog})
+	relatar(FonteArquivo{Caminho: "posts.json"})
+	relatar(FonteArquivo{Caminho: "nao-existe.json"})
+}
+
+// tentarCadastrar cria um feed e explica a recusa quando os dados são inválidos.
+func tentarCadastrar(nome, urlBruta string) {
+	feed, err := novoFeed(nome, urlBruta)
+	if err != nil {
+		if efi, ok := err.(ErroFeedInvalido); ok {
+			fmt.Printf("recusado: %q (%s)\n", efi.URL, efi.Motivo)
+			return
+		}
+		fmt.Println("erro inesperado:", err)
+		return
+	}
+	fmt.Println("cadastrado:", feed.Nome)
+}
+
+// relatar mostra o estado de uma fonte, tratando fonte vazia como situação normal.
+func relatar(f Fonte) {
+	posts, err := carregarPosts(f)
+	if err == ErrFonteVazia {
+		fmt.Printf("%s: sem posts por enquanto\n", descreverFonte(f))
+		return
+	}
+	if err != nil {
+		fmt.Println("falha:", err)
+		return
+	}
+	fmt.Printf("%s: %d posts, o primeiro é %q\n", descreverFonte(f), len(posts), posts[0].Titulo)
+}
+```
+
+```bash
+go run .
+# agregador 0.6.0
+#
+# Blog Exemplo <https://blog.exemplo.com.br/rss.xml>, 230 seguidores (popular)
+# recusado: "ftp://arquivos.exemplo.com/feed.xml" (esquema não suportado: ftp)
+# recusado: "https://sem-nome.exemplo.com/feed.xml" (o nome do feed é obrigatório)
+# cadastrado: Outro Blog
+# memória (Blog Exemplo): 2 posts, o primeiro é "Go 1.25 chegou"
+# memória (Blog Exemplo): sem posts por enquanto
+# arquivo posts.json: 2 posts, o primeiro é "Erros são valores"
+# falha: carregando arquivo nao-existe.json: open nao-existe.json: no such file or directory
+```
+
+Repare em três decisões. O feed principal é essencial, então seu erro encerra o programa com código 1. Um cadastro recusado é esperado, e `tentarCadastrar` explica o motivo usando os campos do `ErroFeedInvalido`. E fonte vazia não é falha: o sentinela permite tratá-la como um estado normal, separado de um arquivo que não existe.
+
+## O que esta versão ainda não faz
+
+O `main` chama `tentarCadastrar` e `relatar` uma vez para cada valor, escrito à mão. Com dez feeds ou cem posts isso não escala, e operações como contar posts recentes ou filtrar os que não têm título exigem percorrer listas inteiras. O próximo capítulo traz o `for`, a única estrutura de repetição de Go, com `continue` e `break`, e o `agregador` ganha funções que percorrem posts e um pequeno prompt de comandos.
+
+## Na entrevista
+
+**Por que Go não tem exceções?** Para que as falhas sejam explícitas. Um erro é um valor devolvido pela função, visível na assinatura e tratado no ponto da chamada. Isso torna o fluxo de controle previsível e obriga quem escreve o código a decidir o que fazer em cada falha.
+
+**O que é a interface `error`?** Uma interface embutida com um único método, `Error() string`. Qualquer tipo com esse método é um erro. O valor `nil` significa ausência de erro.
+
+**Qual a diferença entre um erro sentinela e um tipo de erro personalizado?** O sentinela é uma variável fixa, como `io.EOF`, reconhecida pela identidade, e diz só qual erro aconteceu. O tipo personalizado é uma struct que satisfaz `error` e carrega dados, como a URL recusada, recuperados com type assertion ou `errors.As`.
+
+**Quando usar `panic` em Go?** Só para erros de programação ou estados impossíveis, em que continuar seria pior que parar. Falhas esperadas, como entrada inválida, arquivo ausente ou rede fora do ar, são devolvidas como `error`.
+
+**Por que uma função que devolve um ponteiro nil de tipo concreto como `error` causa bug?** Porque o valor de interface guarda o tipo e o valor. Com o tipo preenchido, a interface não é `nil`, mesmo que o ponteiro seja. Quem chama vê `err != nil` e trata sucesso como falha. O correto é devolver `nil` literalmente.
+
+## Pratique
+
+1. Faça `novoFeed` recusar nomes com mais de 80 caracteres com um `ErroFeedInvalido` cujo motivo inclua o tamanho recebido, usando `fmt.Sprintf`.
+2. Acrescente ao `ErroFeedInvalido` um campo `Campo string` ("nome" ou "url") e mostre-o em `tentarCadastrar`. Atualize as guard clauses e repare que o compilador não aponta as que ficaram sem o campo: descubra por quê e o que isso diz sobre campos omitidos em literais com nomes.
+3. Crie o sentinela `ErrFeedDuplicado` e uma função `verificarDuplicado(novo, existente Feed) error` que o devolve quando as URLs são iguais. Trate-o no `main` com uma mensagem amigável.
+4. Corrompa o `posts.json` (apague uma chave de fechamento) e rode. Leia a mensagem completa e identifique cada camada de contexto. Depois troque o `%w` por `%v` e explique o que se perde, mesmo com a mensagem igual.
+5. Escreva a função com o bug do ponteiro nil descrito no callout, prove que `err != nil` dá verdadeiro com um feed válido e corrija com `return nil`.
+
+<Quiz question="Qual é o tipo subjacente de todo valor error em Go?" options={["Sempre uma string","Sempre uma struct do pacote errors","Uma exceção da linguagem","Uma interface com o método Error() string"]} answer={3} explanation="error é uma interface. O valor concreto por trás pode ser uma struct, um tipo baseado em string ou qualquer tipo com o método Error, mas sempre é manipulado pela interface." />
+
+<Quiz question="Uma função devolve var e *ErroFeedInvalido sem atribuir nada, como error. O que quem chama vê em err != nil?" options={["true, porque a interface guarda o tipo *ErroFeedInvalido","false, porque o ponteiro é nil","Erro de compilação","Panic ao comparar"]} answer={0} explanation="Uma interface só é nil quando tipo e valor são vazios. Aqui o tipo está preenchido, então a interface não é nil, mesmo com o ponteiro nil dentro." />
+
+<Quiz question="Qual é a convenção para mensagens de erro em Go?" options={["Começar com maiúscula e terminar com ponto final","Começar com minúscula, sem ponto final, para encadear com contexto","Incluir sempre o nome da função e o número da linha","Escrever sempre em inglês e em maiúsculas"]} answer={1} explanation="Erros são encadeados como carregando X: decodificando Y: causa. Mensagens em minúscula e sem pontuação final formam uma frase única legível." />
+
+## Base no CodeForge
+
+- [Erros em Go](/learn/go/erros): a interface `error`, wrapping e inspeção de erros.
+- [Defer, panic e recover](/learn/go/defer-panic-recover): o mecanismo de `panic` e quando ele se justifica.
+- [Go: Interfaces, type assertions e type switches](/learn/carreira-go/go-interfaces): a base para entender `error` e a type assertion.
+- [Go: Loops, continue e break](/learn/carreira-go/go-loops): o próximo passo do `agregador`.
+- [Go: Erros avançados com wrapping, errors.Is e errors.As](/learn/carreira-go/go-erros-avancados-respostas-api): a continuação deste capítulo no Nível 2.
+
+## Referências
+
+- [Error handling and Go](https://go.dev/blog/error-handling-and-go)
+- [Errors are values](https://go.dev/blog/errors-are-values)
+- [Working with Errors in Go 1.13](https://go.dev/blog/go1.13-errors)
+- [Pacote errors](https://pkg.go.dev/errors)

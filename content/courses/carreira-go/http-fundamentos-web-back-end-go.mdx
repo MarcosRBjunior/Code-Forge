@@ -1,0 +1,375 @@
+---
+title: "HTTP e fundamentos da web para o back-end em Go"
+kind: lesson
+---
+
+Um serviço de back-end é, antes de tudo, um programa que conversa por HTTP. Quem consome a sua API (um front-end, um app, outro serviço, um script com `curl`) não vê o seu código: vê métodos, rotas, códigos de status, headers e corpos JSON. Se essas peças forem usadas de forma inconsistente, como um erro devolvido com status 200 ou um `GET` que altera dados, cada cliente precisa adivinhar o comportamento, e os bugs aparecem na fronteira entre os sistemas, onde são mais difíceis de achar.
+
+Este capítulo é a ponte entre o `agregador` de terminal e a API. Você vai entender a anatomia de uma requisição, escolher métodos e status com critério, serializar JSON com struct tags, desenhar as rotas REST que o agregador terá até o fim do Nível 1 e saber o que é CORS e por que o navegador o exige. Na prática, o agregador troca o download simulado por downloads reais com um `http.Client` configurado com timeout, e você sobe um servidor mínimo com a biblioteca padrão para testar com `curl`.
+
+**Você vai aprender:**
+
+- A estrutura de requisições e respostas HTTP e como inspecioná-las com `curl`
+- Escolher métodos e códigos de status pelo significado, incluindo segurança e idempotência
+- Serializar e desserializar JSON em Go com `encoding/json` e struct tags
+- Desenhar rotas REST para os recursos do agregador e entender o CORS
+- Fazer requisições com `http.Client`, com timeout, verificação de status e fechamento do corpo
+
+## Anatomia de uma requisição
+
+HTTP é um protocolo de texto (na versão 1.1) sobre uma conexão TCP, normalmente protegida por TLS. O cliente envia uma requisição, o servidor devolve uma resposta. O `curl -v` mostra as duas:
+
+```bash
+curl -v https://go.dev/blog/feed.atom -o /dev/null
+```
+
+```text
+> GET /blog/feed.atom HTTP/1.1
+> Host: go.dev
+> User-Agent: curl/8.7.1
+> Accept: */*
+>
+< HTTP/1.1 200 OK
+< Content-Type: application/atom+xml; charset=utf-8
+< Content-Length: 41235
+< Cache-Control: public, max-age=3600
+<
+```
+
+As linhas com `>` são a requisição: **método** (`GET`), **caminho** (`/blog/feed.atom`), versão e **headers**. Uma requisição pode ter também um **corpo**, separado dos headers por uma linha em branco. As linhas com `<` são a resposta: **código de status** (`200 OK`), headers e, depois, o corpo (o XML do feed, descartado aqui com `-o /dev/null`).
+
+Os comandos de `curl` que você vai usar o tempo todo com a API:
+
+```bash
+curl -i http://localhost:8080/v1/healthz            # -i mostra status e headers da resposta
+curl -X POST http://localhost:8080/v1/usuarios \
+  -H "Content-Type: application/json" \
+  -d '{"nome": "Ana"}'                               # POST com corpo JSON
+curl -H "Authorization: ApiKey 3f9a..." http://localhost:8080/v1/posts?limite=10
+```
+
+No PowerShell do Windows, `curl` pode ser um apelido para outro comando; use `curl.exe` para garantir o curl de verdade. Clientes gráficos (Postman, Insomnia, Bruno, extensões de editor) fazem o mesmo com botões, mas o `curl` é o que funciona em qualquer servidor e em scripts.
+
+## Métodos: o verbo da requisição
+
+| Método | Uso | Seguro | Idempotente |
+|---|---|---|---|
+| `GET` | ler um recurso ou uma lista | sim | sim |
+| `POST` | criar um recurso, disparar uma ação | não | não |
+| `PUT` | substituir um recurso inteiro | não | sim |
+| `PATCH` | alterar parte de um recurso | não | não (em geral) |
+| `DELETE` | remover um recurso | não | sim |
+
+**Seguro** significa que não altera estado no servidor: um `GET` pode ser repetido, pré-carregado pelo navegador ou guardado em cache sem efeito colateral. **Idempotente** significa que repetir a requisição deixa o servidor no mesmo estado que fazê-la uma vez: apagar a inscrição 42 duas vezes dá no mesmo que apagar uma. Isso importa porque clientes, proxies e balanceadores repetem requisições quando a conexão cai, e um `POST` repetido pode criar dois registros. No Nível 3 você resolve isso com chaves de idempotência.
+
+## Códigos de status
+
+O status diz ao cliente o que aconteceu, antes de ele ler o corpo. As famílias: **2xx** sucesso, **3xx** redirecionamento, **4xx** erro do cliente (a requisição está errada) e **5xx** erro do servidor (a requisição estava certa, mas você falhou). Os que o agregador usa:
+
+| Status | Constante em Go | Quando |
+|---|---|---|
+| 200 OK | `http.StatusOK` | leitura ou operação bem-sucedida |
+| 201 Created | `http.StatusCreated` | recurso criado por `POST` |
+| 204 No Content | `http.StatusNoContent` | sucesso sem corpo, como um `DELETE` |
+| 400 Bad Request | `http.StatusBadRequest` | JSON inválido, campo faltando |
+| 401 Unauthorized | `http.StatusUnauthorized` | sem credencial ou credencial inválida |
+| 403 Forbidden | `http.StatusForbidden` | autenticado, mas sem permissão |
+| 404 Not Found | `http.StatusNotFound` | recurso inexistente |
+| 405 Method Not Allowed | `http.StatusMethodNotAllowed` | rota existe, método não |
+| 409 Conflict | `http.StatusConflict` | conflito, como URL de feed já cadastrada |
+| 500 Internal Server Error | `http.StatusInternalServerError` | bug ou falha do servidor |
+
+A distinção entre 4xx e 5xx tem consequência operacional: erros 4xx são problema de quem chamou e não costumam disparar alerta; erros 5xx significam que o seu serviço tem um defeito ou uma dependência fora do ar, e devem aparecer nos logs e nas métricas. No próximo capítulo, a função de resposta de erro do agregador registra no log só os 5xx, exatamente por isso.
+
+## Headers
+
+Headers são pares chave e valor com metadados. Os nomes não diferenciam maiúsculas de minúsculas; em Go, o tipo `http.Header` normaliza para a forma canônica (`content-type` vira `Content-Type`). Os mais importantes para uma API:
+
+- **`Content-Type`**: o formato do corpo. Uma API JSON responde com `application/json`; quem envia JSON deve mandar o mesmo valor.
+- **`Accept`**: os formatos que o cliente aceita na resposta.
+- **`Authorization`**: a credencial. O agregador usa `Authorization: ApiKey <chave>`; com JWT, no Nível 2, o esquema é `Bearer <token>`.
+- **`User-Agent`**: quem está fazendo a requisição. Ao baixar feeds de terceiros, identifique o agregador: alguns servidores bloqueiam clientes anônimos.
+- **`Cache-Control`**, **`ETag`** e **`Last-Modified`**: controle de cache, úteis para não baixar de novo um feed que não mudou.
+
+## JSON em Go
+
+O pacote `encoding/json` converte structs em JSON (`Marshal`) e JSON em structs (`Unmarshal`). Só campos **exportados** (com inicial maiúscula) participam, e as **struct tags** definem o nome da chave:
+
+```go
+// exemplo_json/main.go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+)
+
+type usuario struct {
+	ID       string    `json:"id"`
+	CriadoEm time.Time `json:"criado_em"`
+	Nome     string    `json:"nome"`
+	Apelido  string    `json:"apelido,omitempty"` // some do JSON se vazio
+	ChaveAPI string    `json:"-"`                 // nunca serializado
+	senha    string    // não exportado: ignorado pelo json
+}
+
+func main() {
+	u := usuario{
+		ID:       "3b1f8c2e-9d4a-4c1e-8f7a-2b6d5e9c0a11",
+		CriadoEm: time.Date(2026, 11, 3, 14, 0, 0, 0, time.UTC),
+		Nome:     "Ana",
+		ChaveAPI: "segredo",
+		senha:    "outro segredo",
+	}
+	dados, err := json.Marshal(u)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(string(dados))
+	// {"id":"3b1f8c2e-...","criado_em":"2026-11-03T14:00:00Z","nome":"Ana"}
+
+	var entrada struct {
+		Nome string `json:"nome"`
+	}
+	dec := json.NewDecoder(strings.NewReader(`{"nome": "Bruno", "idade": 30}`))
+	if err := dec.Decode(&entrada); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(entrada.Nome) // Bruno ("idade" é ignorada)
+}
+```
+
+Detalhes que valem para toda a carreira:
+
+- `time.Time` vira texto no formato RFC 3339 (`2026-11-03T14:00:00Z`), o padrão de fato para datas em APIs.
+- Campos que estão no JSON mas não na struct são ignorados em silêncio. Para rejeitá-los, use `dec.DisallowUnknownFields()`.
+- Campos que estão na struct mas não no JSON ficam com o valor zero. Um `Nome` vazio pode significar "não enviado" ou "enviado vazio"; se a diferença importar, use ponteiro (`*string`).
+- `json.Marshal` devolve bytes; em servidores, `json.NewDecoder(r.Body)` lê direto do corpo da requisição, sem carregá-lo inteiro antes numa string.
+
+O agregador usa **snake_case** nas chaves (`criado_em`, `usuario_id`), a convenção mais comum em APIs públicas e a mesma das colunas do banco.
+
+<Callout type="warning" title="Campo minúsculo some do JSON sem aviso">
+Se você declarar `nome string` (minúsculo) numa struct de resposta, `json.Marshal` simplesmente não o inclui, e não há erro nem aviso. O mesmo vale ao decodificar: o campo fica vazio. Quando um campo "não aparece" na resposta da API, a primeira suspeita é a inicial minúscula ou uma tag com nome errado.
+</Callout>
+
+## REST: recursos e rotas
+
+REST é um estilo de desenho de APIs em que a URL identifica um **recurso** (substantivo, no plural) e o método diz o que fazer com ele. O agregador terá estas rotas até o fim do Nível 1:
+
+| Método e rota | O que faz | Autenticação |
+|---|---|---|
+| `GET /v1/healthz` | o serviço está no ar | não |
+| `GET /v1/err` | devolve um erro de exemplo | não |
+| `POST /v1/usuarios` | cria um usuário | não |
+| `GET /v1/usuarios` | dados do usuário da chave | sim |
+| `POST /v1/feeds` | cadastra um feed e inscreve o dono | sim |
+| `GET /v1/feeds` | lista todos os feeds | não |
+| `POST /v1/inscricoes` | inscreve o usuário num feed | sim |
+| `GET /v1/inscricoes` | lista as inscrições do usuário | sim |
+| `DELETE /v1/inscricoes/{inscricaoID}` | cancela uma inscrição | sim |
+| `GET /v1/posts?limite=10` | posts dos feeds do usuário | sim |
+
+Repare nos padrões: verbos ficam no método, não na URL (`POST /v1/feeds`, não `/v1/criarFeed`); identificadores vão no caminho (`/inscricoes/{inscricaoID}`); filtros e paginação vão na query string (`?limite=10`); e tudo fica sob `/v1`, para que uma mudança incompatível possa nascer em `/v2` sem quebrar quem usa a versão atual.
+
+## CORS: o navegador pedindo permissão
+
+Navegadores aplicam a **política de mesma origem**: um JavaScript carregado de `https://painel.exemplo.com` não pode ler respostas de `http://localhost:8080` (outra origem: esquema, domínio ou porta diferentes), a menos que o servidor autorize. **CORS** (Cross-Origin Resource Sharing) é o mecanismo dessa autorização, feito por headers.
+
+Para requisições que não são "simples" (por exemplo, com `Authorization` ou JSON no corpo), o navegador primeiro envia um **preflight**, uma requisição `OPTIONS`, e só segue se a resposta autorizar:
+
+```text
+OPTIONS /v1/feeds HTTP/1.1
+Origin: https://painel.exemplo.com
+Access-Control-Request-Method: POST
+Access-Control-Request-Headers: authorization, content-type
+
+HTTP/1.1 204 No Content
+Access-Control-Allow-Origin: https://painel.exemplo.com
+Access-Control-Allow-Methods: GET, POST, DELETE
+Access-Control-Allow-Headers: Authorization, Content-Type
+Access-Control-Max-Age: 300
+```
+
+No próximo capítulo um middleware de CORS responde a isso automaticamente.
+
+<Callout type="note" title="CORS não protege o seu servidor">
+CORS é uma regra que o **navegador** aplica para proteger o usuário. `curl`, scripts e outros servidores ignoram os headers de CORS e chamam a sua API normalmente. Uma configuração restritiva não substitui autenticação, e uma configuração aberta (`*`) não é falha de segurança por si só numa API que exige chave em cada requisição. O cuidado real é com `AllowCredentials`: nunca combine credenciais de cookie com origem curinga.
+</Callout>
+
+## O cliente HTTP do Go
+
+Agora o agregador baixa os feeds de verdade. A forma mais curta é `http.Get(url)`, mas ela usa o `http.DefaultClient`, que **não tem timeout**: se o servidor do blog aceitar a conexão e nunca responder, a goroutine fica presa para sempre. Em código de produção, crie o seu cliente:
+
+```go
+// baixar.go
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+// clienteHTTP é compartilhado: o http.Client é seguro para uso concorrente
+// e reaproveita conexões entre requisições.
+var clienteHTTP = &http.Client{Timeout: 10 * time.Second}
+
+const limiteFeed = 5 << 20 // 5 MiB: nenhum feed legítimo é maior que isso
+
+func baixarConteudo(cliente *http.Client, url string) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("montar requisição para %s: %w", url, err)
+	}
+	req.Header.Set("User-Agent", "agregador/0.1 (+https://github.com/seu-usuario/agregador)")
+	req.Header.Set("Accept", "application/rss+xml, application/atom+xml, application/xml;q=0.9")
+
+	resp, err := cliente.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("baixar %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("baixar %s: status %s", url, resp.Status)
+	}
+	corpo, err := io.ReadAll(io.LimitReader(resp.Body, limiteFeed))
+	if err != nil {
+		return nil, fmt.Errorf("ler corpo de %s: %w", url, err)
+	}
+	return corpo, nil
+}
+```
+
+A `baixarFeed` simulada sai de `baixar.go`: mova-a para `simulacao.go`, porque as funções de `concorrencia.go` continuam a usá-la até o scraper saber transformar XML em posts.
+
+Cada linha de `baixarConteudo` responde a um problema real:
+
+- **`Timeout: 10 * time.Second`** limita a requisição inteira: conexão, envio, espera e leitura do corpo.
+- **`defer resp.Body.Close()`** devolve a conexão ao pool. Sem ele, cada requisição deixa uma conexão aberta, e depois de algumas centenas o processo esgota os descritores de arquivo.
+- **Status diferente de 200 não é erro para o cliente HTTP.** `cliente.Do` só devolve `err` quando a requisição nem chegou ao fim (DNS, conexão recusada, timeout). Um 404 ou 503 volta com `err == nil`, e é você quem precisa conferir `resp.StatusCode`.
+- **`io.LimitReader`** impede que um servidor malicioso ou quebrado envie gigabytes e esgote a memória.
+
+O `main` usa o `WaitGroup` do capítulo de `sync` para baixar todos em paralelo:
+
+```go
+// main.go (trecho)
+var wg sync.WaitGroup
+for _, f := range feeds {
+	wg.Go(func() {
+		inicio := time.Now()
+		corpo, err := baixarConteudo(clienteHTTP, f.URL)
+		if err != nil {
+			log.Println(err)
+			return
+		}
+		fmt.Printf("%-22s %7d bytes em %v\n", f.Nome, len(corpo), time.Since(inicio).Round(time.Millisecond))
+	})
+}
+wg.Wait()
+
+// Blog do Go               41235 bytes em 312ms
+// 2026/11/27 10:15:02 baixar https://exemplo.com/quebrado: status 404 Not Found
+```
+
+Por enquanto o corpo é só contado em bytes. Transformar esse XML em `Post` com `encoding/xml` é trabalho do scraper, no fim do Nível 1.
+
+<Callout type="warning" title="http.Get em produção é um timeout infinito">
+`http.Get`, `http.Post` e o `http.DefaultClient` não têm limite de tempo. Num scraper que roda em loop, um único servidor lento prende goroutines até o serviço parar de responder. Sempre crie um `http.Client` com `Timeout` e compartilhe-o: criar um cliente novo por requisição também desperdiça o pool de conexões. No Nível 2, o `context` acrescenta cancelamento por requisição.
+</Callout>
+
+## Um servidor mínimo com a biblioteca padrão
+
+O lado do servidor usa os mesmos tipos. Desde o Go 1.22, o `http.ServeMux` aceita método e parâmetros de caminho no padrão da rota:
+
+```go
+// exemplo_servidor/main.go
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+)
+
+func escreverJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Println("escrever resposta:", err)
+	}
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/healthz", func(w http.ResponseWriter, r *http.Request) {
+		escreverJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /v1/feeds/{id}", func(w http.ResponseWriter, r *http.Request) {
+		escreverJSON(w, http.StatusOK, map[string]string{"id": r.PathValue("id")})
+	})
+
+	log.Println("ouvindo em :8080")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
+
+```bash
+curl -i http://localhost:8080/v1/healthz           # 200 {"status":"ok"}
+curl -i -X POST http://localhost:8080/v1/healthz   # 405 Method Not Allowed
+curl -i http://localhost:8080/v1/feeds/42          # 200 {"id":"42"}
+curl -i http://localhost:8080/nada                 # 404 page not found
+```
+
+Um handler é qualquer função com a assinatura `func(http.ResponseWriter, *http.Request)`: o `ResponseWriter` é onde você escreve a resposta (headers, depois status, depois corpo, nessa ordem), e o `*http.Request` traz método, URL, headers e corpo. Essa assinatura é a mesma no chi, que o próximo capítulo adota.
+
+## O que esta versão ainda não faz
+
+O agregador baixa feeds reais, mas continua sendo um programa que roda e termina; o servidor deste capítulo é um experimento separado. O próximo capítulo transforma o agregador em API: carrega a configuração de um `.env`, monta as rotas com o chi e o middleware de CORS, padroniza respostas JSON e de erro com `responderJSON` e `responderErro`, e expõe `GET /v1/healthz`.
+
+## Na entrevista
+
+**Qual a diferença entre PUT e PATCH?** `PUT` substitui o recurso inteiro pelo corpo enviado e é idempotente; `PATCH` altera só os campos enviados e, em geral, não é idempotente.
+
+**O que significa um método ser idempotente, e por que isso importa?** Repetir a requisição produz o mesmo estado que executá-la uma vez. Importa porque clientes e proxies repetem requisições após falhas de rede; repetir um `DELETE` é seguro, repetir um `POST` pode duplicar dados.
+
+**Quando devolver 400, 401, 403, 404 e 409?** 400 para requisição malformada; 401 quando falta credencial ou ela é inválida; 403 quando o usuário é conhecido mas não tem permissão; 404 quando o recurso não existe; 409 quando a operação conflita com o estado atual, como um cadastro duplicado.
+
+**O que é CORS e quem o aplica?** É o mecanismo pelo qual um servidor autoriza, via headers, que páginas de outra origem leiam suas respostas. Quem aplica é o navegador, com preflight `OPTIONS` em requisições não simples; clientes fora do navegador ignoram CORS.
+
+**Quais cuidados ao usar o cliente HTTP do Go?** Criar um `http.Client` com `Timeout` e reutilizá-lo, sempre fechar `resp.Body`, conferir `resp.StatusCode` (status de erro não vira `err`) e limitar o tamanho do corpo lido.
+
+## Pratique
+
+1. Use `curl -v` contra três feeds reais e anote, para cada um, o `Content-Type`, o tamanho e se há `ETag` ou `Last-Modified`.
+2. Acrescente ao `exemplo_servidor` a rota `POST /v1/eco`, que decodifica `{"nome": "..."}` e devolve `{"ola": "..."}`. Envie um JSON inválido e faça a rota responder 400.
+3. Mude o timeout do `clienteHTTP` para 50 ms e veja quais feeds falham. Leia a mensagem de erro e identifique em que fase a requisição foi interrompida.
+4. Envie o header `If-None-Match` com o `ETag` de um feed já baixado e trate o status `304 Not Modified` em `baixarConteudo` (sem corpo, sem erro).
+5. Escreva, numa tabela, as rotas do agregador com o status de sucesso de cada uma e dois status de erro possíveis.
+
+<Quiz question="O cliente HTTP do Go recebe uma resposta 503 de um servidor. O que cliente.Do devolve?" options={["Um erro com a mensagem 503","A resposta com StatusCode 503 e err igual a nil","Uma resposta nil e um erro de timeout","Nada: o cliente repete a requisição até receber 200"]} answer={1} explanation="Do só devolve erro quando a requisição não se completou (DNS, conexão, timeout). Qualquer status HTTP, inclusive 4xx e 5xx, volta como resposta normal, e o código precisa conferir StatusCode." />
+
+<Quiz question="Qual destas requisições é idempotente?" options={["POST /v1/feeds","POST /v1/usuarios","DELETE /v1/inscricoes/42","PATCH que incrementa um contador"]} answer={2} explanation="Remover a inscrição 42 uma ou várias vezes deixa o servidor no mesmo estado. POST cria um recurso novo a cada chamada, e um PATCH que incrementa muda o estado a cada repetição." />
+
+<Quiz question="Uma struct de resposta tem o campo nome string, com tag json. O que aparece no JSON gerado por json.Marshal?" options={["O campo com a chave da tag","O campo com a chave nome","Um erro de serialização","Nada: campos não exportados são ignorados, mesmo com tag"]} answer={3} explanation="encoding/json só enxerga campos exportados, com inicial maiúscula. A tag não muda isso, e não há erro nem aviso: o campo simplesmente não aparece." />
+
+## Base no CodeForge
+
+- [Go: Generics e restrições de tipo](/learn/carreira-go/go-generics): o capítulo anterior do agregador.
+- [Go: Servidor HTTP com chi, CORS e respostas JSON](/learn/carreira-go/go-servidor-http-chi-json): o próximo passo, em que o agregador vira API.
+- [HTTP/1.1](/learn/redes/http-1) e [HTTP/2](/learn/redes/http-2): o protocolo por dentro.
+- [O que acontece ao digitar uma URL](/learn/redes/o-que-acontece-ao-digitar-url): DNS, TCP, TLS e HTTP numa sequência só.
+- [TLS](/learn/redes/tls): o que protege o `https://` dos feeds.
+- [API gateway](/learn/system-design/api-gateway): onde CORS, autenticação e versionamento costumam morar em sistemas maiores.
+
+## Referências
+
+- [Pacote net/http](https://pkg.go.dev/net/http)
+- [Pacote encoding/json](https://pkg.go.dev/encoding/json)
+- [Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements)
+- [MDN: HTTP](https://developer.mozilla.org/pt-BR/docs/Web/HTTP)
+- [MDN: CORS](https://developer.mozilla.org/pt-BR/docs/Web/HTTP/CORS)

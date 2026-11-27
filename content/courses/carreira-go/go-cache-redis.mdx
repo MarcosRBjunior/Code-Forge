@@ -1,0 +1,457 @@
+---
+title: "Go: Cache com Redis"
+kind: lesson
+---
+
+Toda listagem que a API serve custa uma ida ao PostgreSQL, e as listagens mais pedidas são justamente as que menos mudam. `GET /v1/feeds` devolve o mesmo resultado para todo mundo durante horas; `GET /v1/posts` de um usuário muda só quando o scraper encontra algo novo nos feeds que ele segue. Quando o tráfego cresce, o banco passa o dia respondendo perguntas cujas respostas ele já deu, e a latência de cada requisição passa a depender da fila de conexões do pool. Um cache guarda a resposta pronta num lugar mais barato de consultar. O difícil não é guardar, é saber quando a resposta guardada deixou de valer, e o que fazer quando milhares de requisições chegam no exato momento em que ela expira.
+
+O `agregador` ganha o Redis como cache compartilhado entre todas as réplicas da API. As duas leituras mais quentes passam a usar cache-aside com TTL, a invalidação acontece na escrita (com versionamento de chave para os posts de cada usuário), o `singleflight` impede que uma chave expirada derrube o banco com consultas repetidas, e o rate limit por IP do capítulo de segurança, que vivia na memória de cada processo, vira um limite distribuído que vale para o conjunto de réplicas.
+
+**Você vai aprender:**
+
+- Quando cache vale a pena e o que muda na consistência dos dados ao adotá-lo
+- Implementar cache-aside com `github.com/redis/go-redis/v9`, TTL com jitter e uma função genérica reutilizável
+- Invalidar na escrita e versionar chaves para não precisar procurar chaves por padrão
+- Evitar o cache stampede com `golang.org/x/sync/singleflight` sem deixar o `context` de um cliente cancelar a carga dos outros
+- Fazer o sistema degradar com elegância quando o Redis cai
+- Construir um rate limit distribuído com um script Lua atômico
+
+## Por que um cache, e por que fora do processo
+
+A forma mais simples de cache em Go é um `map` protegido por `sync.RWMutex` dentro da própria API. Ele é rápido (nanossegundos, sem rede), mas cada réplica tem o seu: com três pods, um feed recém-criado aparece em uma réplica e não nas outras até que cada uma expire o seu valor, e invalidar exige avisar todas. O Redis resolve isso sendo um único lugar, acessível por todas as réplicas, com expiração por chave e operações atômicas. O custo é uma ida à rede, normalmente abaixo de um milissegundo dentro do mesmo data center, ainda muito menos que uma consulta com junção no PostgreSQL.
+
+Antes de cachear, responda três perguntas. A leitura é muito mais frequente que a escrita (feeds são criados poucas vezes por dia e listados o tempo todo)? Quanto tempo de dado velho é aceitável (ver um feed novo 5 minutos depois, sim; um saldo bancário desatualizado, não)? A consulta é cara de verdade? Meça antes: cachear uma busca por chave primária que leva 0,3 ms só acrescenta uma peça para quebrar.
+
+Com o cache, o sistema passa a ter duas fontes de verdade que podem divergir por alguns segundos. Isso é uma decisão de produto, não só técnica: deixe o TTL de cada chave escrito no código, perto da chave, com o motivo.
+
+## Redis no ambiente local
+
+Acrescente o Redis ao `compose.yaml`. A política `allkeys-lru` faz o Redis descartar as chaves menos usadas quando a memória enche, o comportamento que se espera de um cache (sem ela, o padrão `noeviction` faz as escritas falharem).
+
+```yaml
+# compose.yaml (trecho)
+services:
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    ports: ["6379:6379"]
+```
+
+```bash
+go get github.com/redis/go-redis/v9 golang.org/x/sync
+docker compose up -d redis && docker compose exec redis redis-cli ping   # PONG
+```
+
+O `internal/config` ganha o campo `RedisURL`, lido da variável `REDIS_URL` (por exemplo `redis://localhost:6379/0`), com a mesma validação dos outros campos. O Valkey, fork aberto do Redis mantido pela Linux Foundation, fala o mesmo protocolo e funciona com o mesmo cliente, caso a licença do Redis seja um problema na sua empresa.
+
+No `cmd/api/main.go`, o cliente é criado uma vez e compartilhado. Ele já mantém um pool de conexões e é seguro para uso concorrente.
+
+```go
+// cmd/api/main.go (trecho)
+opt, err := redis.ParseURL(cfg.RedisURL)
+if err != nil {
+	return fmt.Errorf("REDIS_URL inválida: %w", err)
+}
+opt.DialTimeout = 2 * time.Second
+opt.ReadTimeout = 200 * time.Millisecond
+opt.WriteTimeout = 200 * time.Millisecond
+rdb := redis.NewClient(opt)
+defer rdb.Close()
+
+// sem Ping obrigatório: o cache é otimização e a API sobe mesmo sem ele
+
+c := cache.Novo(rdb, logger)
+servico := feeds.NovoServicoComCache(feeds.NovoServico(queries), c)
+```
+
+Os timeouts curtos são deliberados. O padrão de leitura do go-redis é 3 segundos; se o Redis travar, cada requisição esperaria 3 segundos antes de cair no banco, e a API ficaria mais lenta do que sem cache nenhum.
+
+## Cache-aside com uma função genérica
+
+No padrão **cache-aside** (ou *lazy loading*), a aplicação consulta o cache; se a chave não existe (um *miss*), busca no banco e grava no cache para a próxima vez. O banco continua sendo a fonte de verdade e o cache só guarda o que foi pedido. Como esse fluxo se repete para cada tipo de dado, ele cabe numa função genérica. Ela precisa ser função, e não método, porque métodos em Go não podem ter parâmetros de tipo próprios.
+
+```go
+// internal/cache/cache.go
+package cache
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
+)
+
+type Cache struct {
+	rdb    *redis.Client
+	grupo  singleflight.Group
+	logger *slog.Logger
+}
+
+func Novo(rdb *redis.Client, logger *slog.Logger) *Cache {
+	return &Cache{rdb: rdb, logger: logger}
+}
+
+// Lembrar devolve o valor da chave; na falta, chama carregar uma única vez
+// por chave (mesmo com muitas requisições simultâneas) e grava o resultado.
+func Lembrar[T any](ctx context.Context, c *Cache, chave string, ttl time.Duration,
+	carregar func(context.Context) (T, error)) (T, error) {
+	var zero T
+
+	dados, err := c.rdb.Get(ctx, chave).Bytes()
+	switch {
+	case err == nil:
+		var v T
+		if err := json.Unmarshal(dados, &v); err == nil {
+			return v, nil
+		}
+		c.logger.WarnContext(ctx, "cache: valor ilegível, recarregando", "chave", chave)
+	case errors.Is(err, redis.Nil):
+		// miss: segue para o banco
+	default:
+		c.logger.WarnContext(ctx, "cache indisponível", "chave", chave, "erro", err)
+	}
+
+	ch := c.grupo.DoChan(chave, func() (any, error) {
+		// a carga não pode morrer porque o primeiro cliente desistiu
+		ctxCarga, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		v, err := carregar(ctxCarga)
+		if err != nil {
+			return nil, err
+		}
+		c.gravar(ctxCarga, chave, v, ttl)
+		return v, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return zero, res.Err
+		}
+		v, ok := res.Val.(T)
+		if !ok {
+			return zero, fmt.Errorf("cache: tipo inesperado para %q", chave)
+		}
+		return v, nil
+	}
+}
+
+func (c *Cache) gravar(ctx context.Context, chave string, v any, ttl time.Duration) {
+	dados, err := json.Marshal(v)
+	if err != nil {
+		c.logger.ErrorContext(ctx, "cache: falha ao serializar", "chave", chave, "erro", err)
+		return
+	}
+	// até 10% a mais, para chaves gravadas juntas não expirarem juntas
+	ttl += time.Duration(rand.Int64N(int64(ttl/10) + 1))
+	if err := c.rdb.Set(ctx, chave, dados, ttl).Err(); err != nil {
+		c.logger.WarnContext(ctx, "cache: falha ao gravar", "chave", chave, "erro", err)
+	}
+}
+
+func (c *Cache) Apagar(ctx context.Context, chaves ...string) error {
+	return c.rdb.Del(ctx, chaves...).Err()
+}
+```
+
+Repare nas decisões. **Erro do Redis não é erro da requisição**: qualquer falha de leitura vira um miss e a requisição segue para o banco (o cache é *fail-open*). **Valor ilegível também vira miss** e é recarregado. **O jitter no TTL** espalha a expiração de chaves criadas no mesmo instante, como logo depois de um deploy. E **JSON** é legível no `redis-cli` durante a depuração; MessagePack ou Protocol Buffers economizam CPU e bytes quando o volume justificar.
+
+<Callout type="warning" title="O context do primeiro cliente não pode cancelar a carga de todos">
+Com `singleflight`, a primeira requisição executa a função e as outras esperam o mesmo resultado. Se a função usasse o `ctx` dessa primeira requisição e o cliente fechasse a conexão, o cancelamento derrubaria a consulta e todas as requisições que esperavam receberiam `context canceled`, embora os seus clientes continuassem ali. Por isso a carga roda com `context.WithoutCancel(ctx)` (Go 1.21+), que mantém os valores do contexto (request ID, trace) mas não o cancelamento, mais um timeout próprio. Cada chamador, por sua vez, desiste sozinho com o `select` sobre `ctx.Done()`, sem afetar os demais. É por isso que o código usa `DoChan` em vez de `Do`.
+</Callout>
+
+## Cache stampede e o singleflight
+
+Imagine `GET /v1/feeds` recebendo 2.000 requisições por segundo. A chave expira; nos 40 ms que a consulta leva, chegam 80 requisições, todas encontram o miss e todas vão ao banco com a mesma consulta. Com uma consulta mais pesada, o banco desacelera, a consulta passa a levar 400 ms, chegam 800 requisições nesse intervalo, e o efeito se alimenta. Isso é o **cache stampede** (ou *thundering herd*).
+
+O `singleflight.Group` resolve o caso dentro de um processo: chamadas simultâneas com a mesma chave compartilham uma única execução. Com cinco réplicas, o banco recebe no máximo cinco consultas por expiração, em vez de centenas. Para eliminar até essas, há o lock distribuído na recarga (`SET chave:lock 1 NX PX 5000`: só quem obtém o lock recarrega) e a expiração antecipada probabilística (perto do fim do TTL, cada leitura tem uma pequena chance de recarregar antes da hora). Para o `agregador`, `singleflight` mais jitter resolvem com folga; as outras técnicas estão em [Cache stampede](/learn/system-design/cache-stampede).
+
+## Ligando o cache ao serviço de feeds
+
+O cache entra como um decorador do serviço de `internal/feeds`. A struct embute o `*Servico` original, então todos os métodos continuam disponíveis, e sobrescreve só as leituras que serão cacheadas e as escritas que invalidam. Os handlers de `internal/api` não mudam: eles dependem de uma interface pequena, e o `*ServicoComCache` a satisfaz. (Os nomes de métodos abaixo seguem o serviço do capítulo de arquitetura; ajuste se o seu tiver outra assinatura.)
+
+```go
+// internal/feeds/cache.go
+package feeds
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/seu-usuario/agregador/internal/cache"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+const (
+	// lista global: muda pouco, e ver um feed novo minutos depois é aceitável
+	chaveFeeds = "agregador:v1:feeds"
+	ttlFeeds   = 5 * time.Minute
+	// posts: o scraper grava sem passar pela API, então o TTL é o que limita o atraso
+	ttlPosts = 30 * time.Second
+)
+
+type ServicoComCache struct {
+	*Servico
+	cache *cache.Cache
+}
+
+func NovoServicoComCache(s *Servico, c *cache.Cache) *ServicoComCache {
+	return &ServicoComCache{Servico: s, cache: c}
+}
+
+func (s *ServicoComCache) ListarFeeds(ctx context.Context) ([]database.Feed, error) {
+	return cache.Lembrar(ctx, s.cache, chaveFeeds, ttlFeeds, s.Servico.ListarFeeds)
+}
+
+func chaveVersaoPosts(usuarioID uuid.UUID) string {
+	return fmt.Sprintf("agregador:v1:usuarios:%s:posts:versao", usuarioID)
+}
+
+func (s *ServicoComCache) PostsDoUsuario(ctx context.Context, usuarioID uuid.UUID, limite int32) ([]database.Post, error) {
+	versao, err := s.cache.Versao(ctx, chaveVersaoPosts(usuarioID))
+	if err != nil {
+		// sem a versão não dá para montar a chave certa: vai direto ao banco
+		return s.Servico.PostsDoUsuario(ctx, usuarioID, limite)
+	}
+	chave := fmt.Sprintf("agregador:v1:usuarios:%s:posts:v%d:limite:%d", usuarioID, versao, limite)
+	return cache.Lembrar(ctx, s.cache, chave, ttlPosts, func(ctx context.Context) ([]database.Post, error) {
+		return s.Servico.PostsDoUsuario(ctx, usuarioID, limite)
+	})
+}
+```
+
+`s.Servico.ListarFeeds` é um *method value*: uma função já ligada ao receptor, com a assinatura `func(context.Context) ([]database.Feed, error)`, e o compilador infere `T` a partir dela. As chaves seguem um padrão fixo, `aplicação:versão-do-formato:entidade:id:...`, que deixa o `redis-cli` legível e permite descartar todo o cache de uma vez mudando `v1` para `v2` quando o formato do valor mudar.
+
+## Invalidação: apague depois de escrever
+
+Para a lista de feeds, a regra é simples: depois que a escrita no banco deu certo, apague a chave. A próxima leitura recarrega.
+
+```go
+// internal/feeds/cache.go (continuação)
+func (s *ServicoComCache) CriarFeed(ctx context.Context, usuarioID uuid.UUID, nome, url string) (database.Feed, error) {
+	feed, err := s.Servico.CriarFeed(ctx, usuarioID, nome, url)
+	if err != nil {
+		return database.Feed{}, err
+	}
+	if err := s.cache.Apagar(ctx, chaveFeeds); err != nil {
+		slog.WarnContext(ctx, "cache: falha ao invalidar feeds", "erro", err)
+	}
+	s.novaVersaoPosts(ctx, usuarioID) // o dono é inscrito no feed
+	return feed, nil
+}
+
+func (s *ServicoComCache) ExcluirInscricao(ctx context.Context, inscricaoID, usuarioID uuid.UUID) error {
+	if err := s.Servico.ExcluirInscricao(ctx, inscricaoID, usuarioID); err != nil {
+		return err
+	}
+	s.novaVersaoPosts(ctx, usuarioID)
+	return nil
+}
+
+func (s *ServicoComCache) novaVersaoPosts(ctx context.Context, usuarioID uuid.UUID) {
+	if err := s.cache.NovaVersao(ctx, chaveVersaoPosts(usuarioID)); err != nil {
+		slog.WarnContext(ctx, "cache: falha ao versionar posts", "usuario_id", usuarioID, "erro", err)
+	}
+}
+```
+
+`CriarInscricao` recebe a mesma sobrescrita de `ExcluirInscricao`. A falha ao invalidar é registrada e não devolvida: o dado já foi gravado no banco, e responder erro ao cliente o levaria a repetir uma operação que deu certo. O TTL é a rede de segurança que limita quanto tempo um valor velho sobrevive a uma invalidação perdida.
+
+Os posts de um usuário têm muitas variantes (uma chave por `limite`), e apagar todas exigiria procurá-las por padrão. Em vez disso, cada usuário tem um **número de versão**, que entra no nome da chave. Invalidar é só incrementar o número com `NovaVersao`: as chaves da versão antiga deixam de ser lidas e expiram sozinhas. Os dois métodos ficam no `internal/cache/cache.go`:
+
+```go
+// internal/cache/cache.go (continuação)
+// Versao devolve o número atual da chave de versão (0 se ela ainda não existe).
+func (c *Cache) Versao(ctx context.Context, chave string) (int64, error) {
+	v, err := c.rdb.Get(ctx, chave).Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	return v, err
+}
+
+func (c *Cache) NovaVersao(ctx context.Context, chave string) error {
+	return c.rdb.Incr(ctx, chave).Err()
+}
+```
+
+<Callout type="warning" title="Nunca use KEYS em produção">
+`KEYS agregador:v1:usuarios:*` parece a forma óbvia de apagar um grupo de chaves, mas o comando percorre o banco inteiro e o Redis, que executa comandos numa única thread, fica parado até ele terminar. Com milhões de chaves, isso trava todas as réplicas da API por segundos. `SCAN` com cursor não bloqueia, mas continua sendo O(n) e lento. O versionamento de chave evita a busca: você nunca precisa saber quais chaves existem para invalidá-las.
+</Callout>
+
+Resta uma corrida clássica: uma leitura busca o valor antigo, a escrita grava e apaga a chave, e só então a leitura atrasada grava o valor antigo no cache. O TTL limita o estrago; quando importar, apague de novo alguns segundos depois (*delayed double delete*) ou invalide a partir do log de mudanças do banco (CDC).
+
+E os posts que o scraper encontra? Ele grava direto no banco, num processo separado, sem passar pelo serviço com cache. O TTL de 30 segundos é o atraso máximo aceito. Se o produto pedir mais frescor, o `cmd/notificador`, que já consome `posts.criados` e sabe quem segue cada feed, pode chamar `NovaVersao` para cada inscrito.
+
+## Quando o Redis cai
+
+Com o desenho acima, o Redis fora do ar faz cada leitura esperar até o `ReadTimeout` (200 ms), registrar um aviso e ir ao banco. A API continua funcionando, mais lenta, e o banco recebe toda a carga que o cache absorvia; se ele foi dimensionado contando com o cache, pode não aguentar. Reduzem o estrago os timeouts curtos do `main`, um circuit breaker em volta do Redis igual ao do capítulo de resiliência (depois de algumas falhas, o cache é ignorado por alguns segundos sem nem tentar a conexão) e um alerta sobre a taxa de acerto, métrica que o próximo capítulo cria.
+
+O Redis também não deve entrar na verificação de prontidão da API (o `/readyz` do capítulo de Kubernetes). Se entrasse, uma queda do Redis tiraria todas as réplicas do balanceamento, transformando a perda de uma otimização numa queda total.
+
+<Callout type="tip" title="Cache negativo e listas vazias">
+Um feed consultado por ID que não existe gera um miss a cada requisição, e um cliente mal-intencionado pode usar isso para forçar consultas ao banco. Cachear a ausência por pouco tempo (por exemplo, um marcador "não existe" por 30 segundos) fecha essa porta. Já uma lista vazia de posts é um resultado válido e deve ser cacheada normalmente: no `Lembrar`, ela vira `null` em JSON e volta como slice nil, que os handlers já tratam como lista vazia.
+</Callout>
+
+## Rate limit distribuído
+
+O limitador do capítulo de segurança usava `golang.org/x/time/rate` em memória. Com três réplicas atrás de um balanceador, cada uma conta só as requisições que recebeu, e um cliente consegue até três vezes o limite. Com o Redis, todas as réplicas contam no mesmo lugar. A versão mais simples é a **janela fixa**: um contador por IP e por intervalo de tempo, incrementado atomicamente.
+
+```go
+// internal/api/limite_redis.go
+package api
+
+import (
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// INCR e PEXPIRE no mesmo script: o Redis executa scripts de forma atômica,
+// então não existe contador sem expiração se o processo morrer entre os dois.
+var scriptJanela = redis.NewScript(`
+local atual = redis.call("INCR", KEYS[1])
+if atual == 1 then
+  redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+return atual
+`)
+
+func LimitePorIP(rdb *redis.Client, limite int64, janela time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err != nil {
+				ip = r.RemoteAddr // sem porta: usa o endereço inteiro
+			}
+			intervalo := time.Now().UnixMilli() / janela.Milliseconds()
+			chave := fmt.Sprintf("agregador:v1:limite:%s:%d", ip, intervalo)
+
+			n, err := scriptJanela.Run(r.Context(), rdb, []string{chave}, janela.Milliseconds()).Int64()
+			if err != nil {
+				// sem Redis, não bloqueia ninguém
+				slog.WarnContext(r.Context(), "rate limit indisponível", "erro", err)
+				next.ServeHTTP(w, r)
+				return
+			}
+			if n > limite {
+				w.Header().Set("Retry-After", strconv.Itoa(int(janela.Seconds())))
+				responderErro(w, http.StatusTooManyRequests, "muitas requisições, tente mais tarde")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+```
+
+No roteador, `r.Use(LimitePorIP(rdb, 300, time.Minute))` substitui o limitador em memória. `Script.Run` tenta primeiro `EVALSHA` (só o hash do script) e reenvia o código com `EVAL` se o Redis ainda não o conhece, então o script trafega uma vez só. A janela fixa tem um defeito conhecido: um cliente pode fazer 300 requisições no último segundo de uma janela e mais 300 no primeiro da seguinte. Quando isso importar, use janela deslizante ou GCRA (o pacote `github.com/go-redis/redis_rate/v10` implementa GCRA sobre o mesmo cliente). Se a API estiver atrás de um proxy, o IP real vem de um cabeçalho como `X-Forwarded-For`, e só deve ser lido quando o proxy é confiável, como discutido no capítulo de segurança.
+
+## Testando sem um Redis de verdade
+
+O `github.com/alicebob/miniredis/v2` é um servidor Redis em memória, escrito em Go, que sobe dentro do teste. Ele permite até avançar o relógio para testar expiração sem esperar.
+
+```go
+// internal/cache/cache_test.go
+package cache_test
+
+import (
+	"context"
+	"log/slog"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/seu-usuario/agregador/internal/cache"
+)
+
+func TestLembrarCarregaUmaVez(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	c := cache.Novo(rdb, slog.New(slog.DiscardHandler))
+
+	var chamadas atomic.Int32
+	carregar := func(ctx context.Context) ([]string, error) {
+		chamadas.Add(1)
+		return []string{"https://go.dev/blog/feed.atom"}, nil
+	}
+
+	for range 3 {
+		if _, err := cache.Lembrar(t.Context(), c, "teste:feeds", time.Minute, carregar); err != nil {
+			t.Fatalf("erro inesperado: %v", err)
+		}
+	}
+	if n := chamadas.Load(); n != 1 {
+		t.Fatalf("carregar chamado %d vezes, esperava 1", n)
+	}
+}
+```
+
+Para testar a expiração, `mr.FastForward(2 * time.Minute)` avança o relógio do miniredis além do TTL (mesmo com o jitter), e a chamada seguinte deve levar o contador a 2. Para testar o Redis fora do ar, chame `mr.Close()` antes de `Lembrar` e confira que o valor vem do `carregar` sem erro.
+
+## O que esta versão ainda não faz
+
+O cache funciona, mas é uma caixa-preta: você não sabe a taxa de acerto, quanto tempo cada ida ao Redis leva, nem se a lentidão de uma requisição veio do cache, do banco ou do Kafka. Com a API, o scraper e o notificador conversando por HTTP, Redis, PostgreSQL e Kafka, os logs de cada processo já não contam a história de uma requisição inteira. O próximo capítulo instrumenta tudo com OpenTelemetry e Prometheus.
+
+## Na entrevista
+
+**O que é cache-aside e qual a alternativa?** No cache-aside, a aplicação lê do cache e, no miss, busca no banco e preenche o cache; o banco é a fonte de verdade. Nas alternativas, o cache fica no caminho da escrita: write-through grava no cache e no banco juntos, write-behind grava no cache e persiste depois (rápido, mas arrisca perder dados). Cache-aside é o mais comum porque só cacheia o que é lido e tolera a queda do cache.
+
+**Por que apagar a chave na escrita em vez de atualizá-la com o novo valor?** Porque duas escritas concorrentes podem atualizar o cache na ordem inversa da do banco, deixando um valor errado que só sai com o TTL. Apagar é idempotente e deixa a próxima leitura buscar o valor correto. Atualizar também obriga a escrita a conhecer todas as formas em que o dado é cacheado.
+
+**O que é cache stampede e como evitar?** É a avalanche de consultas ao banco quando uma chave muito lida expira e muitas requisições dão miss ao mesmo tempo. Evita-se com coalescência de requisições (`singleflight` no processo), lock distribuído na recarga, jitter no TTL e expiração antecipada probabilística.
+
+**O que acontece com a sua API se o Redis cair?** Ela continua respondendo, porque o cache é fail-open: erros do Redis viram miss, com timeouts curtos para não acumular latência. O risco é o banco receber toda a carga, então há circuit breaker no cliente e alerta sobre a taxa de acerto. O Redis fica fora do readiness para não derrubar todas as réplicas.
+
+**Como invalidar um grupo de chaves sem usar KEYS?** Versionando: uma chave de versão por grupo entra no nome das chaves do grupo, e invalidar é incrementá-la com `INCR`. As chaves antigas deixam de ser lidas e expiram pelo TTL. Outra opção é manter um `SET` com os nomes das chaves do grupo e apagá-las a partir dele.
+
+## Pratique
+
+1. Suba o Redis no compose, ligue o `ServicoComCache` e use `redis-cli MONITOR` para ver os `GET`, `SET` e `DEL` enquanto chama `GET /v1/feeds` e `POST /v1/feeds`.
+2. Escreva o teste do stampede: 50 goroutines (use `sync.WaitGroup.Go`) chamando `Lembrar` com um `carregar` lento, e verifique que o contador de chamadas termina em 1.
+3. Implemente a sobrescrita de `CriarInscricao` e escreva um teste que mostre que, depois de seguir um feed, `PostsDoUsuario` não devolve a lista antiga.
+4. Faça o `cmd/notificador` chamar `NovaVersao` para cada inscrito ao processar um evento de `posts.criados`, e meça com que atraso um post novo aparece em `GET /v1/posts`.
+5. Envolva as chamadas ao Redis num circuit breaker com `sony/gobreaker/v2` e mostre, com o Redis parado, que a latência de `GET /v1/feeds` volta ao normal depois que o circuito abre.
+
+<Quiz question="Por que a função de carga dentro do singleflight usa context.WithoutCancel?" options={["Para que o Redis não expire a chave durante a carga","Para que o cancelamento da requisição que iniciou a carga não faça todas as outras que esperam o mesmo resultado falharem","Porque singleflight não aceita funções que recebem context","Para que a consulta ao banco rode sem timeout"]} answer={1} explanation="A primeira requisição executa a carga em nome de todas. Se o cliente dela desistir, o cancelamento derrubaria a consulta compartilhada. WithoutCancel mantém os valores do contexto, e um timeout próprio continua limitando a duração." />
+
+<Quiz question="A lista de feeds está em cache com TTL de 5 minutos e um usuário cria um feed. Qual a ordem correta das operações?" options={["Apagar a chave e depois gravar no banco","Gravar no banco e depois atualizar a chave com a lista nova montada em memória","Gravar no banco e, se der certo, apagar a chave","Gravar no banco e esperar o TTL expirar"]} answer={2} explanation="O banco é a fonte de verdade, então a escrita vem primeiro. Apagar em vez de atualizar evita gravar no cache uma lista fora de ordem por escritas concorrentes. Apagar antes da escrita aumenta a janela em que uma leitura recoloca o valor antigo." />
+
+<Quiz question="Por que o rate limit em memória com x/time/rate deixa de funcionar bem com várias réplicas?" options={["Porque x/time/rate não é seguro para uso concorrente","Porque cada réplica conta só as requisições que recebeu, e o cliente obtém até N vezes o limite","Porque o balanceador de carga já faz rate limit","Porque o Go não permite middlewares com estado"]} answer={1} explanation="O estado do limitador vive na memória de cada processo. Com o Redis, todas as réplicas incrementam o mesmo contador, de forma atômica, e o limite vale para o conjunto." />
+
+## Base no CodeForge
+
+- [Estratégias de cache](/learn/system-design/estrategias-de-cache): cache-aside, write-through e write-behind comparados.
+- [Cache stampede](/learn/system-design/cache-stampede): locks de recarga e expiração antecipada probabilística em detalhe.
+- [Invalidação de cache](/learn/system-design/invalidacao-de-cache): por que é um dos problemas difíceis e as técnicas para lidar com ele.
+- [Rate limiting](/learn/system-design/rate-limiting): janela fixa, janela deslizante, token bucket e GCRA.
+- [Microsserviços em Go: retries, circuit breaker e idempotência](/learn/carreira-go/go-microsservicos-resiliencia): o circuit breaker que também protege o cliente do Redis.
+- [Go: Generics](/learn/go/generics): a base da função `Lembrar`.
+
+## Referências
+
+- [go-redis: documentação do cliente Go para Redis](https://redis.io/docs/latest/develop/clients/go/)
+- [Pacote github.com/redis/go-redis/v9](https://pkg.go.dev/github.com/redis/go-redis/v9)
+- [Pacote golang.org/x/sync/singleflight](https://pkg.go.dev/golang.org/x/sync/singleflight)
+- [Redis: políticas de remoção de chaves](https://redis.io/docs/latest/develop/reference/eviction/)
+- [Redis: scripts Lua com EVAL](https://redis.io/docs/latest/develop/interact/programmability/eval-intro/)

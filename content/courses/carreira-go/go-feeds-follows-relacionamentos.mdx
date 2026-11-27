@@ -1,0 +1,475 @@
+---
+title: "Go: Feeds, follows e relacionamentos no banco"
+kind: lesson
+---
+
+Um agregador de RSS só tem valor quando liga pessoas a fontes: Ana cadastra o blog que acompanha, Rui descobre esse blog na lista e passa a segui-lo também, e cada um vê apenas o que escolheu. Essas frases escondem dois relacionamentos diferentes. Um feed pertence a quem o cadastrou (um para muitos), e um usuário segue vários feeds enquanto um feed tem vários seguidores (muitos para muitos). Modelar isso errado gera duplicatas, dados órfãos e rotas que deixam um usuário mexer no que é do outro.
+
+Aqui o `agregador` ganha as tabelas `feeds` e `inscricoes`, com chaves estrangeiras e `ON DELETE CASCADE`, as queries correspondentes no sqlc e cinco rotas: criar e listar feeds, inscrever-se, listar inscrições e cancelar uma inscrição pelo id na URL. O arquivo `models.go` passa a concentrar a conversão dos tipos do banco para o JSON da API.
+
+**Você vai aprender:**
+
+- Modelar um para muitos e muitos para muitos com chaves estrangeiras, `UNIQUE` composto e `ON DELETE CASCADE`
+- Escrever queries `:one`, `:many` e `:exec` no sqlc e ajustar nomes gerados
+- Ler parâmetros de caminho com `chi.URLParam` (e `r.PathValue` na biblioteca padrão)
+- Proteger recursos de outros usuários filtrando pelo dono na própria query
+- Separar o modelo do banco do modelo da API, com uma função genérica de conversão de listas
+
+## Migração 003: feeds
+
+```sql
+-- sql/schema/003_feeds.sql
+-- +goose Up
+CREATE TABLE feeds (
+    id            UUID PRIMARY KEY,
+    criado_em     TIMESTAMP NOT NULL,
+    atualizado_em TIMESTAMP NOT NULL,
+    nome          TEXT NOT NULL,
+    url           TEXT UNIQUE NOT NULL,
+    usuario_id    UUID NOT NULL REFERENCES usuarios (id) ON DELETE CASCADE
+);
+
+-- +goose Down
+DROP TABLE feeds;
+```
+
+`usuario_id ... REFERENCES usuarios (id)` é a **chave estrangeira**: o banco recusa um feed cujo `usuario_id` não exista em `usuarios`. A regra mora no banco, e não no Go, porque o banco é o único lugar que enxerga todas as escritas, inclusive as de outro serviço, de um script ou de você no `psql`.
+
+`ON DELETE CASCADE` decide o que acontece quando o usuário é apagado: os feeds dele vão junto. As alternativas são `RESTRICT` (proíbe apagar o usuário enquanto houver feeds) e `SET NULL` (mantém o feed sem dono, o que exigiria a coluna aceitar nulo). Escolha conforme o significado do dado; aqui um feed sem dono não faz sentido.
+
+O `NOT NULL` em `usuario_id` também importa para o código gerado. Sem ele, o sqlc gera `uuid.NullUUID` no lugar de `uuid.UUID`, e cada uso vira `uuid.NullUUID{UUID: id, Valid: true}`. Quando o tipo gerado parecer estranho, olhe primeiro as restrições da coluna.
+
+`url TEXT UNIQUE` impede o mesmo feed cadastrado duas vezes. Quem chegar depois deve seguir o existente, e o scraper não baixa a mesma URL em dobro.
+
+## Migração 004: inscrições
+
+O relacionamento muitos para muitos precisa de uma tabela no meio, em que cada linha diz "este usuário segue este feed". Tutoriais em inglês a chamam de `feed_follows`; aqui é `inscricoes`.
+
+```sql
+-- sql/schema/004_inscricoes.sql
+-- +goose Up
+CREATE TABLE inscricoes (
+    id            UUID PRIMARY KEY,
+    criado_em     TIMESTAMP NOT NULL,
+    atualizado_em TIMESTAMP NOT NULL,
+    usuario_id    UUID NOT NULL REFERENCES usuarios (id) ON DELETE CASCADE,
+    feed_id       UUID NOT NULL REFERENCES feeds (id) ON DELETE CASCADE,
+    UNIQUE (usuario_id, feed_id)
+);
+
+CREATE INDEX inscricoes_feed_id_idx ON inscricoes (feed_id);
+
+-- +goose Down
+DROP TABLE inscricoes;
+```
+
+O `UNIQUE (usuario_id, feed_id)` vale para o par: o mesmo usuário pode seguir vários feeds, o mesmo feed pode ter vários seguidores, mas o mesmo par não se repete. Ele também cria um índice começando por `usuario_id`, o que deixa rápida a listagem "inscrições do usuário X".
+
+O índice em `feed_id` é seu. O PostgreSQL **não** cria índice para chaves estrangeiras automaticamente, e duas operações dependem dele: o `CASCADE` ao apagar um feed (que procura as inscrições daquele feed) e o `JOIN` com posts no capítulo de posts. Sem índice, ambas leem a tabela inteira.
+
+```bash
+cd sql/schema
+goose postgres "postgres://agregador:agregador@localhost:5432/agregador" up
+cd ../..
+```
+
+<Callout type="note" title="Esquema de goose em uma direção só">
+Se você errar uma migração que ainda não saiu da sua máquina, `goose down` seguido de `goose up` resolve. Depois que outra pessoa ou outro ambiente a aplicou, a correção é uma migração nova. A pasta `sql/schema` conta a história do banco, e essa história não se reescreve.
+</Callout>
+
+## Queries e nomes gerados
+
+```sql
+-- sql/queries/feeds.sql
+-- name: CriarFeed :one
+INSERT INTO feeds (id, criado_em, atualizado_em, nome, url, usuario_id)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING *;
+
+-- name: ListarFeeds :many
+SELECT * FROM feeds ORDER BY criado_em;
+```
+
+```sql
+-- sql/queries/inscricoes.sql
+-- name: CriarInscricao :one
+INSERT INTO inscricoes (id, criado_em, atualizado_em, usuario_id, feed_id)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING *;
+
+-- name: ListarInscricoesDoUsuario :many
+SELECT * FROM inscricoes WHERE usuario_id = $1 ORDER BY criado_em;
+
+-- name: ExcluirInscricao :exec
+DELETE FROM inscricoes WHERE id = $1 AND usuario_id = $2;
+```
+
+O sufixo depois do nome diz ao sqlc o formato do retorno: `:one` devolve uma struct e erro (com `sql.ErrNoRows` se não houver linha), `:many` devolve uma slice, `:exec` devolve só o erro (e `:execrows`, além do erro, quantas linhas foram afetadas). `ExcluirInscricao` usa `:exec`: por enquanto basta saber se o comando rodou.
+
+O sqlc nomeia a struct de cada tabela no singular, com regras de inflexão do inglês. `usuarios` vira `Usuario` e `feeds` vira `Feed`, mas `inscricoes` cai na regra de "heroes" para "hero" e viraria `Inscrico`. Corrija no `sqlc.yaml`, sem tocar no código gerado:
+
+```yaml
+# sqlc.yaml
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema: "sql/schema"
+    queries: "sql/queries"
+    gen:
+      go:
+        package: "database"
+        out: "internal/database"
+        inflection_exclude_table_names:
+          - "inscricoes"
+        rename:
+          inscricoes: "Inscricao"
+```
+
+```bash
+sqlc generate
+```
+
+Agora `internal/database` tem `database.Feed`, `database.Inscricao`, `CriarFeedParams`, `CriarInscricaoParams`, `ExcluirInscricaoParams{ID, UsuarioID}` e os métodos correspondentes em `*database.Queries`.
+
+## models.go: o banco não é o contrato da API
+
+As structs geradas não têm tags `json`, então o JSON sairia com chaves `ID`, `CriadoEm`, `UsuarioID`. Mais importante: o formato da resposta é um contrato com os clientes, e não pode mudar só porque uma coluna mudou. A camada de conversão em `models.go` é onde você decide o que expõe.
+
+```go
+// models.go
+package main
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+type Usuario struct {
+	ID           uuid.UUID `json:"id"`
+	CriadoEm     time.Time `json:"criado_em"`
+	AtualizadoEm time.Time `json:"atualizado_em"`
+	Nome         string    `json:"nome"`
+	ChaveAPI     string    `json:"chave_api"`
+}
+
+type Feed struct {
+	ID           uuid.UUID `json:"id"`
+	CriadoEm     time.Time `json:"criado_em"`
+	AtualizadoEm time.Time `json:"atualizado_em"`
+	Nome         string    `json:"nome"`
+	URL          string    `json:"url"`
+	UsuarioID    uuid.UUID `json:"usuario_id"`
+}
+
+type Inscricao struct {
+	ID           uuid.UUID `json:"id"`
+	CriadoEm     time.Time `json:"criado_em"`
+	AtualizadoEm time.Time `json:"atualizado_em"`
+	UsuarioID    uuid.UUID `json:"usuario_id"`
+	FeedID       uuid.UUID `json:"feed_id"`
+}
+
+func converterUsuario(u database.Usuario) Usuario {
+	return Usuario{
+		ID:           u.ID,
+		CriadoEm:     u.CriadoEm,
+		AtualizadoEm: u.AtualizadoEm,
+		Nome:         u.Nome,
+		ChaveAPI:     u.ChaveApi,
+	}
+}
+
+func converterFeed(f database.Feed) Feed {
+	return Feed{
+		ID:           f.ID,
+		CriadoEm:     f.CriadoEm,
+		AtualizadoEm: f.AtualizadoEm,
+		Nome:         f.Nome,
+		URL:          f.Url,
+		UsuarioID:    f.UsuarioID,
+	}
+}
+
+func converterInscricao(i database.Inscricao) Inscricao {
+	return Inscricao{
+		ID:           i.ID,
+		CriadoEm:     i.CriadoEm,
+		AtualizadoEm: i.AtualizadoEm,
+		UsuarioID:    i.UsuarioID,
+		FeedID:       i.FeedID,
+	}
+}
+
+// mapear aplica conv a cada item. Devolve slice vazia (nunca nil),
+// para que o JSON seja [] e não null.
+func mapear[T, U any](itens []T, conv func(T) U) []U {
+	saida := make([]U, 0, len(itens))
+	for _, item := range itens {
+		saida = append(saida, conv(item))
+	}
+	return saida
+}
+```
+
+Tutoriais costumam escrever uma função por lista (`databaseFeedsToFeeds`, `databaseFeedFollowsToFeedFollows`), todas com o mesmo laço. `mapear` resolve com generics: `T` é o tipo de entrada, `U` o de saída, e a função de conversão de um item é passada como valor. Uma função só, testada uma vez.
+
+<Callout type="warning" title="Slice nil vira null no JSON">
+`encoding/json` codifica uma slice `nil` como `null` e uma slice vazia como `[]`. Um usuário sem inscrições receberia `null`, e um front-end que faz `lista.map(...)` quebraria. Por isso `mapear` começa com `make([]U, 0, len(itens))`. O sqlc devolve `nil` quando a query não encontra linhas, então a conversão é o lugar certo para garantir `[]`.
+</Callout>
+
+## Feeds: criar e listar
+
+```go
+// handler_feed.go
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+func (apiCfg *apiConfig) handlerCriarFeed(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+	type parametros struct {
+		Nome string `json:"nome"`
+		URL  string `json:"url"`
+	}
+	var params parametros
+	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+		responderErro(w, http.StatusBadRequest, "JSON inválido")
+		return
+	}
+	if params.Nome == "" {
+		responderErro(w, http.StatusBadRequest, "o nome do feed é obrigatório")
+		return
+	}
+	u, err := url.ParseRequestURI(params.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		responderErro(w, http.StatusBadRequest, "a URL do feed deve ser http ou https")
+		return
+	}
+
+	agora := time.Now().UTC()
+	feed, err := apiCfg.DB.CriarFeed(r.Context(), database.CriarFeedParams{
+		ID:           uuid.New(),
+		CriadoEm:     agora,
+		AtualizadoEm: agora,
+		Nome:         params.Nome,
+		Url:          u.String(),
+		UsuarioID:    usuario.ID,
+	})
+	if err != nil {
+		responderErro(w, http.StatusBadRequest, "não foi possível criar o feed")
+		return
+	}
+
+	inscricao, err := apiCfg.DB.CriarInscricao(r.Context(), database.CriarInscricaoParams{
+		ID:           uuid.New(),
+		CriadoEm:     agora,
+		AtualizadoEm: agora,
+		UsuarioID:    usuario.ID,
+		FeedID:       feed.ID,
+	})
+	if err != nil {
+		responderErro(w, http.StatusInternalServerError, "feed criado, mas a inscrição falhou")
+		return
+	}
+
+	responderJSON(w, http.StatusCreated, struct {
+		Feed      Feed      `json:"feed"`
+		Inscricao Inscricao `json:"inscricao"`
+	}{converterFeed(feed), converterInscricao(inscricao)})
+}
+
+func (apiCfg *apiConfig) handlerListarFeeds(w http.ResponseWriter, r *http.Request) {
+	feeds, err := apiCfg.DB.ListarFeeds(r.Context())
+	if err != nil {
+		responderErro(w, http.StatusInternalServerError, "não foi possível listar os feeds")
+		return
+	}
+	responderJSON(w, http.StatusOK, mapear(feeds, converterFeed))
+}
+```
+
+Repare no que o cliente **não** manda: id, datas e dono. O id vem de `uuid.New()`, as datas do relógio do servidor e o dono do middleware. Aceitar `usuario_id` do corpo permitiria a qualquer um criar feeds em nome de outro.
+
+Quem cadastra um feed quase sempre quer segui-lo, então `POST /v1/feeds` já cria a inscrição do dono e devolve as duas coisas. `201 Created` é o status de criação; `200` funcionaria, mas `201` diz mais ao cliente.
+
+<Callout type="warning" title="Duas escritas sem transação">
+Se `CriarInscricao` falhar depois de `CriarFeed`, o feed fica no banco sem a inscrição do dono. O certo é executar as duas escritas numa transação (`db.BeginTx` e `queries.WithTx(tx)`, que o sqlc gera), para que ambas aconteçam ou nenhuma. O `apiConfig` atual guarda só `*database.Queries`, sem o `*sql.DB`; os exercícios pedem essa mudança, e o capítulo de arquitetura a incorpora à camada de serviço.
+</Callout>
+
+## Inscrições: criar, listar e excluir
+
+```go
+// handler_inscricao.go
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+func (apiCfg *apiConfig) handlerCriarInscricao(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+	type parametros struct {
+		FeedID uuid.UUID `json:"feed_id"`
+	}
+	var params parametros
+	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+		responderErro(w, http.StatusBadRequest, "JSON inválido")
+		return
+	}
+
+	agora := time.Now().UTC()
+	inscricao, err := apiCfg.DB.CriarInscricao(r.Context(), database.CriarInscricaoParams{
+		ID:           uuid.New(),
+		CriadoEm:     agora,
+		AtualizadoEm: agora,
+		UsuarioID:    usuario.ID,
+		FeedID:       params.FeedID,
+	})
+	if err != nil {
+		responderErro(w, http.StatusBadRequest, "não foi possível criar a inscrição")
+		return
+	}
+	responderJSON(w, http.StatusCreated, converterInscricao(inscricao))
+}
+
+func (apiCfg *apiConfig) handlerListarInscricoes(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+	inscricoes, err := apiCfg.DB.ListarInscricoesDoUsuario(r.Context(), usuario.ID)
+	if err != nil {
+		responderErro(w, http.StatusInternalServerError, "não foi possível listar as inscrições")
+		return
+	}
+	responderJSON(w, http.StatusOK, mapear(inscricoes, converterInscricao))
+}
+
+func (apiCfg *apiConfig) handlerExcluirInscricao(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+	id, err := uuid.Parse(chi.URLParam(r, "inscricaoID"))
+	if err != nil {
+		responderErro(w, http.StatusBadRequest, "id de inscrição inválido")
+		return
+	}
+
+	err = apiCfg.DB.ExcluirInscricao(r.Context(), database.ExcluirInscricaoParams{
+		ID:        id,
+		UsuarioID: usuario.ID,
+	})
+	if err != nil {
+		responderErro(w, http.StatusInternalServerError, "não foi possível excluir a inscrição")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+```
+
+`uuid.UUID` implementa `encoding.TextUnmarshaler`, então o decodificador JSON converte `"feed_id": "0c7f..."` direto para UUID e devolve erro se o texto não for um UUID válido. Uma inscrição repetida ou um `feed_id` inexistente violam o `UNIQUE` e a chave estrangeira; por enquanto ambos viram 400 genérico. O capítulo de erros avançados distingue os casos e devolve 409 para a duplicata.
+
+### O id vem da URL, o dono vem da chave
+
+Um `DELETE` normalmente não leva corpo; o recurso é identificado pelo caminho. O padrão `{inscricaoID}` na rota captura esse trecho, e `chi.URLParam(r, "inscricaoID")` o devolve como string. O nome precisa ser idêntico nos dois lugares, ou o resultado é string vazia e o `uuid.Parse` falha.
+
+A query apaga `WHERE id = $1 AND usuario_id = $2`. O `id` sozinho já identifica a linha; o `usuario_id` está lá por segurança. Sem ele, quem descobrisse o id da inscrição de outra pessoa (num log, numa resposta, por enumeração) conseguiria cancelá-la. Essa falha tem nome no OWASP, **IDOR** (referência direta insegura a objeto), e é das mais comuns em APIs. Filtrar pelo dono na própria query é a defesa mais robusta, porque não depende de lembrar um `if` no handler.
+
+Se o id for de outra pessoa, o `DELETE` não encontra linha nenhuma e não apaga nada. Para o banco isso não é erro, então esta versão responde sucesso mesmo assim: a operação é segura, mas a resposta mente para quem errou o id. O capítulo de erros avançados troca a query para `:execrows` e devolve 404 quando nenhuma linha é afetada, tanto para "não existe" quanto para "existe, mas é de outro" (responder 403 no segundo caso confirmaria que o id é válido).
+
+Na resposta de sucesso, `204 No Content` diz "deu certo e não há corpo". Não use `responderJSON` com 204: a especificação proíbe corpo nesse status, e o servidor do Go descarta o que você escrever.
+
+## Ligando as rotas
+
+```go
+// main.go (trecho das rotas)
+v1Router.Post("/usuarios", apiCfg.handlerCriarUsuario)
+v1Router.Get("/usuarios", apiCfg.middlewareAuth(apiCfg.handlerObterUsuario))
+
+v1Router.Post("/feeds", apiCfg.middlewareAuth(apiCfg.handlerCriarFeed))
+v1Router.Get("/feeds", apiCfg.handlerListarFeeds)
+
+v1Router.Post("/inscricoes", apiCfg.middlewareAuth(apiCfg.handlerCriarInscricao))
+v1Router.Get("/inscricoes", apiCfg.middlewareAuth(apiCfg.handlerListarInscricoes))
+v1Router.Delete("/inscricoes/{inscricaoID}", apiCfg.middlewareAuth(apiCfg.handlerExcluirInscricao))
+```
+
+`GET /v1/feeds` é público: a lista de feeds serve para descobrir o que seguir. Tudo que lê ou altera dados de um usuário passa pelo middleware.
+
+Na biblioteca padrão, desde o Go 1.22, o equivalente é `mux.Handle("DELETE /v1/inscricoes/{inscricaoID}", ...)` e o handler lê `r.PathValue("inscricaoID")`. O chi continua útil pelos subroteadores e middlewares, mas parâmetros de caminho já não são motivo para adotá-lo.
+
+## Testando o fluxo completo
+
+```bash
+ANA="Authorization: ApiKey <chave da Ana>"
+RUI="Authorization: ApiKey <chave do Rui>"
+
+curl -s -X POST localhost:8080/v1/feeds -H "$ANA" \
+  -d '{"nome": "Hacker News", "url": "https://hnrss.org/frontpage"}'
+# {"feed":{"id":"5b1e...",...},"inscricao":{"id":"a3c9...",...}}
+
+curl -s localhost:8080/v1/feeds
+# [{"id":"5b1e...","nome":"Hacker News",...}]
+
+curl -s -X POST localhost:8080/v1/inscricoes -H "$RUI" -d '{"feed_id": "5b1e..."}'
+curl -s localhost:8080/v1/inscricoes -H "$RUI"
+
+# Ana tenta apagar a inscrição do Rui: nada é apagado (a resposta ainda é 204)
+curl -s -i -X DELETE localhost:8080/v1/inscricoes/<id da inscrição do Rui> -H "$ANA"
+
+# Rui cancela a própria inscrição: 204
+curl -s -i -X DELETE localhost:8080/v1/inscricoes/<id da inscrição do Rui> -H "$RUI"
+```
+
+## O que esta versão ainda não faz
+
+O `agregador` guarda URLs de feeds, mas nunca as visita. Não há posts, e a coluna que diria quando cada feed foi buscado pela última vez ainda não existe. O próximo capítulo cria o scraper: uma goroutine de fundo que, a cada intervalo, escolhe os feeds mais desatualizados, baixa vários em paralelo e interpreta o XML do RSS.
+
+## Na entrevista
+
+**Como você modela um relacionamento muitos para muitos?** Com uma tabela associativa que guarda as duas chaves estrangeiras, um `UNIQUE` no par para impedir duplicatas e índices para as consultas nos dois sentidos.
+
+**O PostgreSQL cria índice para chaves estrangeiras?** Não. Ele cria para `PRIMARY KEY` e `UNIQUE`. Colunas de chave estrangeira usadas em `JOIN`, filtros ou `ON DELETE CASCADE` precisam de índice explícito.
+
+**O que é IDOR e como evitar?** É permitir acesso a um objeto só porque o cliente conhece o id dele. Evita-se verificando o dono em toda operação, de preferência na própria query (`WHERE id = $1 AND usuario_id = $2`).
+
+**Por que não devolver as structs geradas pelo sqlc direto no JSON?** Porque o esquema do banco e o contrato da API mudam por motivos diferentes. Uma camada de conversão controla nomes, omite campos internos e trata nulos sem acoplar o cliente às colunas.
+
+**Que status usar num DELETE bem-sucedido?** `204 No Content` quando não há corpo, ou `200` com uma representação do recurso removido. Para um recurso inexistente ou de outro dono, `404`.
+
+## Pratique
+
+1. Aplique as migrações 003 e 004, rode `sqlc generate` e abra `internal/database/models.go`. Remova temporariamente o `rename` do `sqlc.yaml` e veja o nome que o sqlc gera para a tabela de inscrições.
+2. Apague um usuário no `psql` e confira que os feeds e as inscrições dele sumiram. Depois troque um dos `CASCADE` por `RESTRICT` numa migração nova e repita.
+3. Coloque o `*sql.DB` no `apiConfig` e faça `handlerCriarFeed` criar o feed e a inscrição numa transação com `WithTx`. Force um erro na segunda escrita e confirme que o feed não ficou no banco.
+4. Acrescente `GET /v1/feeds/{feedID}` com uma query `ObterFeed :one`, devolvendo 404 quando o id não existir.
+5. No `psql`, rode `EXPLAIN SELECT * FROM feeds WHERE usuario_id = '...'`, crie um índice em `feeds (usuario_id)`, repita o `EXPLAIN` e compare os planos (com poucas linhas o planejador pode preferir a leitura sequencial; insira alguns milhares de feeds com `generate_series` para ver a diferença). Apague o índice ao terminar, pois as migrações oficiais seguem no próximo capítulo.
+
+<Quiz question="Por que a query ExcluirInscricao filtra também por usuario_id?" options={["Porque o id da inscrição não é único","Para impedir que um usuário apague a inscrição de outro conhecendo apenas o id","Porque o sqlc exige dois parâmetros em DELETE","Para o PostgreSQL usar o índice do UNIQUE"]} answer={1} explanation="O id já é único, mas sozinho permitiria IDOR. Com o dono na cláusula WHERE, um id alheio simplesmente não afeta nenhuma linha." />
+
+<Quiz question="Um usuário sem inscrições chama GET /v1/inscricoes. O sqlc devolveu uma slice nil. O que a API deve responder?" options={["null","Um erro 404","Um objeto vazio","Um array vazio []"]} answer={3} explanation="Lista vazia é um resultado válido. Como encoding/json transforma slice nil em null, a função mapear cria a slice com make para sempre produzir []." />
+
+<Quiz question="Qual a função do UNIQUE (usuario_id, feed_id) na tabela inscricoes?" options={["Impedir que o mesmo usuário siga o mesmo feed duas vezes","Impedir que um feed tenha mais de um seguidor","Impedir que um usuário siga mais de um feed","Substituir as chaves estrangeiras"]} answer={0} explanation="A restrição vale para o par. Usuários seguem vários feeds e feeds têm vários seguidores, mas cada combinação aparece no máximo uma vez." />
+
+## Base no CodeForge
+
+- [Go: Usuários, chaves de API e middleware de autenticação](/learn/carreira-go/go-chaves-api-middleware-autenticacao): o `middlewareAuth` que protege as rotas novas.
+- [Go: Generics e restrições de tipo](/learn/carreira-go/go-generics): o mecanismo por trás de `mapear`.
+- [Tipos e restrições](/learn/sql/tipos-e-restricoes): chaves estrangeiras, `UNIQUE` e `NOT NULL` em detalhe.
+- [Índices](/learn/sql/indices): por que chaves estrangeiras precisam de índice.
+- [Autenticação e autorização](/learn/system-design/autenticacao-autorizacao): autenticar é saber quem é; autorizar é decidir o que pode.
+
+## Referências
+
+- [chi: URLParam e roteamento](https://pkg.go.dev/github.com/go-chi/chi/v5)
+- [Roteamento aprimorado do net/http no Go 1.22](https://go.dev/blog/routing-enhancements)
+- [sqlc: anotações de query](https://docs.sqlc.dev/en/latest/reference/query-annotations.html)
+- [PostgreSQL: restrições e chaves estrangeiras](https://www.postgresql.org/docs/17/ddl-constraints.html)
+- [OWASP API Security: Broken Object Level Authorization](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/)

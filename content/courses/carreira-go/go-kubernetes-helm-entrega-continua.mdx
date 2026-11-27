@@ -1,0 +1,248 @@
+---
+title: "Kubernetes com Go: Helm e entrega contínua no cluster"
+kind: lesson
+---
+
+Os manifestos YAML do capítulo anterior funcionam, mas têm dois problemas claros quando o projeto sai de um único cluster local. Primeiro, repetição: imagem, rótulos e `securityContext` aparecem copiados entre `api`, `scraper`, `notificador` e `migrar`, e trocar de homologação para produção exige manter pastas quase idênticas. Segundo, ordem e automação: rodar `kubectl apply` na mão esperando o Job de migração terminar antes de atualizar os Deployments funciona para um teste, não para um time fazendo dez deploys por dia.
+
+Neste capítulo você empacota os manifestos do `agregador` em um **chart do Helm** parametrizado (`values.yaml` para homologação e `values-prod.yaml` para produção), usa **Helm hooks** para garantir que o Job de migração rode antes do deploy da nova versão e fecha o ciclo com entrega contínua no GitHub Actions e sincronização declarativa com **Argo CD** (GitOps).
+
+**Você vai aprender:**
+
+- Estruturar um chart Helm (`Chart.yaml`, `values.yaml`, `templates/`, `_helpers.tpl`)
+- Parametrizar recursos, réplicas e variáveis por ambiente sem duplicar YAML
+- Rodar migrações do `cmd/migrar` automaticamente com hooks `pre-install` e `pre-upgrade`
+- Fazer upgrades atômicos e rollbacks seguros com `helm upgrade --atomic` e `helm rollback`
+- Integrar build no GitHub Actions com entrega contínua via Helm ou GitOps com Argo CD
+
+## Anatomia de um chart do Helm
+
+Um chart é um pacote de templates Go (`text/template` + funções Sprig) acompanhado de valores padrão:
+
+```text
+deploy/charts/agregador/
+  Chart.yaml              nome, versão do chart e appVersion
+  values.yaml             valores padrão (homologação / local)
+  values-prod.yaml        sobrescritas para produção
+  templates/
+    _helpers.tpl          rótulos e nomes padronizados reutilizáveis
+    configmap.yaml
+    job-migracao.yaml     hook pre-install / pre-upgrade
+    deployment-api.yaml
+    service-api.yaml
+    hpa-api.yaml
+    deployment-scraper.yaml
+    deployment-notificador.yaml
+```
+
+O `Chart.yaml` declara a identidade do pacote:
+
+```yaml
+# deploy/charts/agregador/Chart.yaml
+apiVersion: v2
+name: agregador
+description: Agregador de feeds RSS em Go (API, scraper e notificador)
+type: application
+version: 0.1.0      # versão do chart
+appVersion: "1.4.0" # versão padrão da aplicação
+```
+
+E o `values.yaml` concentra tudo o que muda entre ambientes ou deploys:
+
+```yaml
+# deploy/charts/agregador/values.yaml
+imagem:
+  repositorio: ghcr.io/seu-usuario/agregador
+  tag: "" # se vazio, usa .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+api:
+  porta: 8080
+  portaAdmin: 8081
+  hpa:
+    habilitado: true
+    minReplicas: 2
+    maxReplicas: 6
+    cpuAlvo: 70
+  recursos:
+    requests: { cpu: 100m, memory: 64Mi }
+    limits:   { cpu: 500m, memory: 128Mi }
+
+scraper:
+  intervalo: "1m"
+  concorrencia: 10
+
+config:
+  logLevel: "info"
+```
+
+Em produção (`values-prod.yaml`), você só declara o que muda — por exemplo, `minReplicas: 3`, `maxReplicas: 15`, `limits.memory: 256Mi`.
+
+## Templates limpos com `_helpers.tpl`
+
+Para não repetir blocos de `labels` e nomes em sete arquivos, os helpers ficam em `templates/_helpers.tpl`:
+
+```yaml
+{{/* deploy/charts/agregador/templates/_helpers.tpl */}}
+{{- define "agregador.imagem" -}}
+{{- $tag := .Values.imagem.tag | default .Chart.AppVersion -}}
+{{- printf "%s:%s" .Values.imagem.repositorio $tag -}}
+{{- end -}}
+
+{{- define "agregador.labels" -}}
+app.kubernetes.io/name: agregador
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end -}}
+```
+
+Nos templates de Deployment, basta referenciar o helper:
+
+```yaml
+# deploy/charts/agregador/templates/deployment-api.yaml (trecho)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-api
+  labels:
+    {{- include "agregador.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  {{- if not .Values.api.hpa.habilitado }}
+  replicas: 1
+  {{- end }}
+  template:
+    spec:
+      containers:
+        - name: api
+          image: {{ include "agregador.imagem" . }}
+          command: ["/api"]
+          resources:
+            {{- toYaml .Values.api.recursos | nindent 12 }}
+```
+
+Antes de tocar em qualquer cluster, valide o YAML final gerado localmente:
+
+```bash
+helm lint deploy/charts/agregador
+helm template agregador deploy/charts/agregador -f deploy/charts/agregador/values-prod.yaml --set imagem.tag=v1.4.0
+```
+
+## Migrações garantidas com Helm hooks
+
+No capítulo anterior você rodava `kubectl apply -f migracao.yaml`, esperava com `kubectl wait`, e só então aplicava os Deployments. Com Helm, anotações no próprio Job transformam isso numa regra automática do ciclo de release:
+
+```yaml
+# deploy/charts/agregador/templates/job-migracao.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-migrar-{{ .Release.Revision }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrar
+          image: {{ include "agregador.imagem" . }}
+          command: ["/migrar"]
+          envFrom:
+            - secretRef:
+                name: agregador-segredos
+```
+
+O que essas três anotações fazem:
+
+- **`pre-install,pre-upgrade`:** o Helm cria o Job e espera ele terminar com sucesso **antes** de atualizar qualquer Deployment. Se a migração falhar, os pods antigos continuam rodando sem interrupção.
+- **`hook-delete-policy: before-hook-creation,hook-succeeded`:** limpa Jobs bem-sucedidos para não acumular pods concluídos no namespace, mas preserva o pod se a migração falhar para você poder ler os logs.
+- **`{{ .Release.Revision }}` no nome:** evita conflito de nome imutável do Job entre deploys.
+
+<Callout type="warning" title="Migrações precisam ser compatíveis com a versão anterior">
+Durante um rolling update (ou se um upgrade falhar e precisar de rollback), a versão antiga da API ainda está rodando enquanto a nova migração já foi aplicada. Nunca apague ou renomeie uma coluna usada pela versão atual no mesmo deploy — siga o padrão expand-and-contract (adicione a coluna nova, atualize o código, e só remova a antiga no próximo release).
+</Callout>
+
+## Upgrade atômico e rollback
+
+Na linha de comando ou no CI, instale e atualize com `--atomic` (ou `--wait --timeout`):
+
+```bash
+helm upgrade --install agregador deploy/charts/agregador \
+  --namespace agregador --create-namespace \
+  -f deploy/charts/agregador/values-prod.yaml \
+  --set imagem.tag=sha-a1b2c3d \
+  --atomic --timeout 5m
+```
+
+Se a readiness probe dos novos pods não ficar verde dentro de 5 minutos, `--atomic` desfaz a release automaticamente para a revisão anterior. Para reverter manualmente depois de um deploy problemático:
+
+```bash
+helm history agregador -n agregador
+helm rollback agregador 4 -n agregador
+```
+
+## Entrega contínua: Push (GitHub Actions) vs GitOps (Argo CD)
+
+Existem duas formas maduras de ligar o build ao cluster depois que o CI do capítulo de GitHub Actions publica a imagem no GHCR:
+
+### Modelo Push (GitHub Actions roda `helm upgrade`)
+
+O próprio workflow do GitHub Actions autentica no cluster (via OIDC/IAM ou kubeconfig restrito num `environment` protegido com aprovação manual) e executa `helm upgrade --install --atomic`. É simples de montar e funciona bem para times pequenos, mas exige que o runner do GitHub tenha acesso de rede e permissão de escrita no cluster de produção.
+
+### Modelo Pull / GitOps (Argo CD)
+
+O cluster puxa o estado desejado de um repositório Git. O fluxo fica assim:
+
+```text
+Push na main ──▶ GitHub Actions testa e publica imagem :sha-a1b2c3d
+                      │
+                      ▼ (abre commit/PR alterando tag no values-prod.yaml)
+                 Repositório GitOps ──▶ Argo CD detecta diff ──▶ Sincroniza no cluster
+```
+
+Com Argo CD:
+
+- O GitHub Actions **nunca** precisa de credenciais de administrador do cluster de produção.
+- O Git é o histórico auditável de tudo o que está rodando: quem mudou a tag, quando e por quê.
+- Se alguém alterar um recurso manualmente no cluster, o Argo CD detecta o *drift* e restaura o estado do Git.
+- Hooks do Helm como `pre-install` e `pre-upgrade` são mapeados pelo Argo CD para suas fases equivalentes (`PreSync` e `Sync`).
+
+<Callout type="tip" title="Comece simples, mas com tags imutáveis">
+Mesmo que você comece com `helm upgrade` direto do GitHub Actions em homologação, use sempre o SHA do commit ou a tag SemVer (`v1.4.0`), nunca `latest`. Se o repositório do código e o dos manifestos forem o mesmo no início, garanta que o commit de atualização de tag não dispare o workflow de build em loop (`[skip ci]` ou filtro `paths-ignore`).
+</Callout>
+
+## Na entrevista
+
+**Por que usar Helm em vez de `kubectl apply` com vários arquivos YAML?** O Helm parametriza configurações por ambiente (`values.yaml` vs `values-prod.yaml`), elimina duplicação via templates e helpers, versiona releases inteiras (permitindo `helm rollback` em um comando) e coordena dependências de ordem com hooks (como rodar migrações antes do código novo).
+
+**Qual a diferença entre `pre-upgrade` hook e um `initContainer` para rodar migrações?** Um `initContainer` roda dentro de **cada pod** da API toda vez que um pod sobe ou reinicia — se 10 réplicas subirem juntas, 10 processos tentam migrar ao mesmo tempo e pods lentos atrasam o startup. O hook `pre-upgrade` cria um único `Job` antes de atualizar os Deployments.
+
+**O que é GitOps e qual a vantagem sobre o modelo push no CI?** Em GitOps (com Argo CD ou Flux), um agente dentro do cluster observa o repositório Git como única fonte da verdade e aplica as mudanças. O CI não precisa de acesso direto ao cluster de produção, há histórico completo de auditoria no Git e desvios manuais no cluster são corrigidos automaticamente.
+
+## Pratique
+
+1. Transforme os manifestos do capítulo anterior em um chart em `deploy/charts/agregador` e rode `helm lint` e `helm template` conferindo os YAMLs gerados para `values.yaml` e `values-prod.yaml`.
+2. Suba o chart no cluster `kind` com `helm upgrade --install --atomic` e acompanhe com `kubectl get jobs,pods -w` que o Job de migração conclui antes de o Deployment da API iniciar o rollout.
+3. Force uma falha proposital (por exemplo, uma tag de imagem inexistente) num segundo `helm upgrade --atomic` e observe o Helm voltar à revisão anterior sozinho; depois confira `helm history agregador`.
+
+<Quiz question="Qual é o principal problema de colocar o comando de migração do banco em um initContainer do Deployment da API em vez de um Job com hook pre-upgrade?" options={["initContainers não conseguem ler Secrets","Todas as réplicas da API executam a migração a cada criação ou reinício de pod, acoplando o startup do pod à migração","initContainers não suportam binários Go estáticos","O Kubernetes não permite initContainers com imagem distroless"]} answer={1} explanation="Se o HPA escalar para 10 pods, 10 initContainers tentarão rodar migrações simultaneamente, além de o código antigo ainda estar no ar durante o rolling update." />
+
+<Quiz question="No Helm, para que serve a flag --atomic no comando helm upgrade?" options={["Apagar todos os PVCs do namespace antes do deploy","Impedir que mais de um usuário rode helm ao mesmo tempo","Aguardar os recursos ficarem prontos e reverter automaticamente para a revisão anterior se o deploy ou as probes falharem dentro do timeout","Comprimir os templates em formato binário"]} answer={2} explanation="A flag --atomic ativa --wait e garante rollback automático para a revisão anterior caso ocorra erro ou timeout nas probes." />
+
+<Quiz question="Qual vantagem de segurança o modelo GitOps (pull com Argo CD) traz em relação ao modelo push (GitHub Actions rodando helm upgrade)? " options={["Dispensa completamente o uso de HTTPS nos serviços","O pipeline de CI não precisa guardar credenciais de acesso com privilégio de escrita no cluster de produção","Elimina a necessidade de readiness probes","Compila o binário Go dentro do cluster Kubernetes"]} answer={1} explanation="No modelo pull, apenas o agente dentro do cluster precisa de acesso à API do Kubernetes; o CI apenas publica a imagem e atualiza o manifesto no Git." />
+
+## Base no CodeForge
+
+- [Kubernetes com Go: deploy, probes e configuração](/learn/carreira-go/go-kubernetes-deploy-probes): os manifestos base que este capítulo empacota no chart.
+- [Integração Contínua com Go: lint, testes e build no GitHub Actions](/learn/carreira-go/go-integracao-continua-github-actions): o pipeline de CI que publica a imagem consumida pelo Helm.
+- [Estratégias de deploy](/learn/system-design/estrategias-de-deploy): expand-and-contract, rollback e padrões de entrega.
+
+## Referências
+
+- [Documentação oficial do Helm: Charts e Templates](https://helm.sh/docs/topics/charts/)
+- [Helm Chart Hooks](https://helm.sh/docs/topics/charts_hooks/)
+- [Argo CD: Getting Started](https://argo-cd.readthedocs.io/en/stable/)

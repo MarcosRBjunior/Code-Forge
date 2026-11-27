@@ -1,0 +1,456 @@
+---
+title: "Go: Posts, valores nulos e paginação"
+kind: lesson
+---
+
+O scraper já visita os feeds, mas joga fora tudo o que encontra. Guardar os posts parece só mais um `INSERT`, e é aí que os dados do mundo real aparecem: itens sem descrição, datas escritas em meia dúzia de formatos, o mesmo post chegando a cada rodada e usuários que seguem feeds com milhares de entradas e não podem receber tudo de uma vez. Cada um desses casos exige uma decisão consciente, e as decisões erradas viram strings vazias fingindo ser dados, posts sumindo em silêncio ou consultas que ficam mais lentas a cada página.
+
+Este capítulo fecha a construção do `agregador` no Nível 1. A migração 006 cria a tabela `posts`, o scraper passa a salvar cada item com `salvarPost`, a descrição opcional vira `sql.NullString` no banco e `*string` no JSON, as datas do RSS são interpretadas com vários layouts, duplicatas são ignoradas sem poluir o log, e a rota `GET /v1/posts?limite=` entrega os posts dos feeds que o usuário segue. No fim, você vê por que a paginação por `OFFSET` degrada e como a paginação por cursor (keyset) resolve.
+
+**Você vai aprender:**
+
+- Representar colunas que aceitam nulo com `sql.NullString` e convertê-las para `*string` no JSON
+- Interpretar datas com `time.Parse`, layouts de referência e múltiplos formatos
+- Tratar duplicatas esperadas sem transformá-las em erro de log
+- Escrever uma consulta com `JOIN` que respeita as inscrições do usuário, com limite validado na query string
+- Comparar paginação por `OFFSET` e por cursor (keyset) e implementar a segunda
+
+## Migração 006: posts
+
+```sql
+-- sql/schema/006_posts.sql
+-- +goose Up
+CREATE TABLE posts (
+    id            UUID PRIMARY KEY,
+    criado_em     TIMESTAMP NOT NULL,
+    atualizado_em TIMESTAMP NOT NULL,
+    titulo        TEXT NOT NULL,
+    descricao     TEXT,
+    publicado_em  TIMESTAMP NOT NULL,
+    url           TEXT UNIQUE NOT NULL,
+    feed_id       UUID NOT NULL REFERENCES feeds (id) ON DELETE CASCADE
+);
+
+CREATE INDEX posts_feed_publicado_idx ON posts (feed_id, publicado_em DESC);
+
+-- +goose Down
+DROP TABLE posts;
+```
+
+Cada coluna reflete uma decisão. `titulo` é obrigatório: um post sem título não tem como aparecer numa lista. `descricao` aceita nulo, porque muitos feeds simplesmente não a enviam. `publicado_em` é obrigatório, porque é por ele que os posts são ordenados. `url` é `UNIQUE`: o mesmo post nunca entra duas vezes, e é essa restrição que torna as rodadas repetidas do scraper inofensivas. Apagar um feed apaga os posts dele.
+
+O índice composto em `(feed_id, publicado_em DESC)` atende a consulta mais frequente da API: "posts destes feeds, do mais novo para o mais antigo".
+
+## sql.NullString: nulo não é string vazia
+
+As queries:
+
+```sql
+-- sql/queries/posts.sql
+-- name: CriarPost :one
+INSERT INTO posts (id, criado_em, atualizado_em, titulo, descricao, publicado_em, url, feed_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING *;
+
+-- name: PostsDoUsuario :many
+SELECT posts.* FROM posts
+JOIN inscricoes ON inscricoes.feed_id = posts.feed_id
+WHERE inscricoes.usuario_id = $1
+ORDER BY posts.publicado_em DESC, posts.id DESC
+LIMIT $2;
+```
+
+```bash
+cd sql/schema && goose postgres "$DB_URL" up && cd ../..
+sqlc generate
+```
+
+Uma `string` do Go não tem como valer "nada": o valor zero dela é `""`. Para a coluna `descricao`, que aceita `NULL`, o sqlc gera o campo como `sql.NullString`:
+
+```go
+type NullString struct {
+	String string
+	Valid  bool // Valid é true se String não é NULL
+}
+```
+
+A tentação é preencher sempre com `Valid: true`. Isso grava `''` para todo item sem descrição, e o banco passa a ter duas formas de dizer "não tem": `NULL` em algumas linhas e string vazia em outras. Consultas como `WHERE descricao IS NULL` deixam de funcionar. O correto é derivar `Valid` do próprio conteúdo:
+
+```go
+descricao := sql.NullString{
+	String: item.Description,
+	Valid:  item.Description != "",
+}
+```
+
+O mesmo pacote tem `sql.NullTime`, `sql.NullInt64`, `sql.NullBool` e o genérico `sql.Null[T]` (Go 1.22), todos com a mesma ideia: o valor e um booleano dizendo se ele existe.
+
+## Datas do RSS: layouts de referência
+
+O RSS 2.0 manda datas no formato da RFC 822, por exemplo `Mon, 23 Nov 2026 14:05:00 +0000`. O Go não usa códigos como `%d/%m/%Y`: o layout é a data de referência `Mon Jan 2 15:04:05 MST 2006` escrita no formato desejado (os números 1, 2, 3, 4, 5, 6 e 7 em sequência: mês, dia, hora, minuto, segundo, ano e fuso `-0700`). O pacote `time` já traz constantes para os formatos comuns.
+
+Na prática, cada feed escreve a data de um jeito: com ou sem dia da semana, com `+0000` ou `GMT`, dia com um ou dois dígitos, e alguns usam o formato ISO 8601 do Atom. Tentar uma lista de layouts resolve a maioria:
+
+```go
+// rss.go (acrescente)
+var layoutsData = []string{
+	time.RFC1123Z,                     // Mon, 02 Jan 2006 15:04:05 -0700
+	time.RFC1123,                      // Mon, 02 Jan 2006 15:04:05 MST
+	"Mon, 2 Jan 2006 15:04:05 -0700",  // dia sem zero à esquerda
+	"Mon, 2 Jan 2006 15:04:05 MST",
+	"2 Jan 2006 15:04:05 -0700",       // sem dia da semana
+	time.RFC822Z,                      // 02 Jan 06 15:04 -0700
+	time.RFC3339,                      // 2006-01-02T15:04:05Z07:00
+}
+
+// parsearData interpreta as datas encontradas em feeds e devolve em UTC.
+func parsearData(texto string) (time.Time, error) {
+	texto = strings.TrimSpace(texto)
+	for _, layout := range layoutsData {
+		if t, err := time.Parse(layout, texto); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("formato de data desconhecido: %q", texto)
+}
+```
+
+Acrescente `strings` aos imports de `rss.go`. Converter para UTC antes de gravar é o que mantém a coluna `TIMESTAMP` (sem fuso) coerente: todas as datas do banco ficam na mesma referência.
+
+<Callout type="warning" title="Abreviações de fuso são ambíguas">
+Ao interpretar `MST`, `BRT` ou `EST`, o `time.Parse` só conhece o deslocamento se a abreviação for do fuso local da máquina ou `UTC`/`GMT`; para as demais, ele cria um fuso com aquele nome e deslocamento zero, sem avisar. Um post publicado às 14h em `EST` pode ficar registrado às 14h UTC, cinco horas fora. Prefira feeds com deslocamento numérico e, se a precisão importar, mantenha um mapa próprio de abreviações conhecidas.
+</Callout>
+
+Se nenhum layout servir, o item é descartado e registrado no log. A alternativa seria usar o horário da coleta, mas isso jogaria posts antigos para o topo da lista. Descartar com log deixa o problema visível para você acrescentar o formato que faltou.
+
+## salvarPost e as duplicatas esperadas
+
+```go
+// scraper.go
+package main
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+// ... iniciarScraping como no capítulo anterior ...
+
+func buscarFeed(db *database.Queries, feed database.Feed) {
+	ctx := context.Background()
+
+	if _, err := db.MarcarFeedBuscado(ctx, feed.ID); err != nil {
+		log.Printf("scraper: erro ao marcar %q: %v", feed.Nome, err)
+		return
+	}
+
+	rssFeed, err := urlParaFeed(feed.Url)
+	if err != nil {
+		log.Printf("scraper: erro ao baixar %q (%s): %v", feed.Nome, feed.Url, err)
+		return
+	}
+
+	for _, item := range rssFeed.Channel.Item {
+		salvarPost(db, feed.ID, item)
+	}
+	log.Printf("scraper: feed %q coletado, %d itens lidos", feed.Nome, len(rssFeed.Channel.Item))
+}
+
+func salvarPost(db *database.Queries, feedID uuid.UUID, item RSSItem) {
+	if item.Link == "" {
+		return // sem URL não há como identificar o post
+	}
+	publicadoEm, err := parsearData(item.PubDate)
+	if err != nil {
+		log.Printf("scraper: ignorando %s: %v", item.Link, err)
+		return
+	}
+
+	agora := time.Now().UTC()
+	_, err = db.CriarPost(context.Background(), database.CriarPostParams{
+		ID:           uuid.New(),
+		CriadoEm:     agora,
+		AtualizadoEm: agora,
+		Titulo:       cmp.Or(strings.TrimSpace(item.Title), "(sem título)"),
+		Descricao: sql.NullString{
+			String: item.Description,
+			Valid:  item.Description != "",
+		},
+		PublicadoEm: publicadoEm,
+		Url:         item.Link,
+		FeedID:      feedID,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "duplicate key") {
+			return // já salvo numa rodada anterior: comportamento esperado
+		}
+		log.Printf("scraper: erro ao salvar %s: %v", item.Link, err)
+	}
+}
+```
+
+`cmp.Or` (Go 1.22) devolve o primeiro argumento que não é o valor zero, um jeito curto de escrever "o título ou, se vazio, este texto".
+
+O scraper visita cada feed a cada rodada, e um feed traz os últimos dez, vinte ou cem posts, quase todos já salvos. A restrição `UNIQUE` em `url` recusa os repetidos, e isso não é falha: é exatamente o comportamento planejado. Registrar cada recusa encheria o log com centenas de linhas por minuto e esconderia os erros de verdade. Por isso o caso de chave duplicada retorna em silêncio, e só o resto é registrado.
+
+<Callout type="warning" title="Comparar o texto do erro é frágil">
+`strings.Contains(err.Error(), "duplicate key")` funciona com o driver e a configuração de hoje, e quebra se o PostgreSQL estiver configurado em outro idioma (a mensagem vira "duplicar valor da chave"), se o driver mudar o texto ou se um título de post contiver a expressão. O jeito robusto é inspecionar o código SQLSTATE `23505` com `errors.As` e `*pgconn.PgError`, ou evitar o erro com `INSERT ... ON CONFLICT (url) DO NOTHING`. As duas técnicas estão no capítulo de erros avançados do Nível 2.
+</Callout>
+
+## Do banco ao JSON: *string vira null
+
+A struct `database.Post` tem `Descricao sql.NullString`. Se ela fosse codificada direto, o JSON teria um objeto aninhado, `"Descricao": {"String": "...", "Valid": true}`, que não é o que nenhum cliente espera. JSON tem `null` nativo, e um ponteiro `nil` em Go é codificado como `null`:
+
+```go
+// models.go (acrescente)
+type Post struct {
+	ID           uuid.UUID `json:"id"`
+	CriadoEm     time.Time `json:"criado_em"`
+	AtualizadoEm time.Time `json:"atualizado_em"`
+	Titulo       string    `json:"titulo"`
+	Descricao    *string   `json:"descricao"`
+	PublicadoEm  time.Time `json:"publicado_em"`
+	URL          string    `json:"url"`
+	FeedID       uuid.UUID `json:"feed_id"`
+}
+
+func converterPost(p database.Post) Post {
+	var descricao *string
+	if p.Descricao.Valid {
+		descricao = &p.Descricao.String
+	}
+	return Post{
+		ID:           p.ID,
+		CriadoEm:     p.CriadoEm,
+		AtualizadoEm: p.AtualizadoEm,
+		Titulo:       p.Titulo,
+		Descricao:    descricao,
+		PublicadoEm:  p.PublicadoEm,
+		URL:          p.Url,
+		FeedID:       p.FeedID,
+	}
+}
+
+func converterPosts(posts []database.Post) []Post {
+	return mapear(posts, converterPost)
+}
+```
+
+`&p.Descricao.String` é seguro: `p` é uma cópia local recebida por valor, e o compilador move para o heap qualquer variável cujo endereço escape da função (a análise de escape). Em Go não existe ponteiro pendurado para variável local.
+
+Se você preferir omitir a chave em vez de mandar `null`, acrescente `omitempty` à tag. Para APIs, `null` explícito costuma ser mais claro: o cliente vê que o campo existe e está vazio.
+
+## GET /v1/posts com limite
+
+```go
+// handler_post.go
+package main
+
+import (
+	"net/http"
+	"strconv"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+const (
+	limitePadrao = 20
+	limiteMaximo = 100
+)
+
+func (apiCfg *apiConfig) handlerPostsDoUsuario(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+	limite := limitePadrao
+	if texto := r.URL.Query().Get("limite"); texto != "" {
+		n, err := strconv.Atoi(texto)
+		if err != nil || n < 1 {
+			responderErro(w, http.StatusBadRequest, "limite deve ser um inteiro positivo")
+			return
+		}
+		limite = min(n, limiteMaximo)
+	}
+
+	posts, err := apiCfg.DB.PostsDoUsuario(r.Context(), database.PostsDoUsuarioParams{
+		UsuarioID: usuario.ID,
+		Limit:     int32(limite),
+	})
+	if err != nil {
+		responderErro(w, http.StatusInternalServerError, "não foi possível buscar os posts")
+		return
+	}
+	responderJSON(w, http.StatusOK, converterPosts(posts))
+}
+```
+
+```go
+// main.go (acrescente às rotas)
+v1Router.Get("/posts", apiCfg.middlewareAuth(apiCfg.handlerPostsDoUsuario))
+```
+
+O teto de 100 não é preciosismo. Sem ele, `?limite=1000000` faz o banco ordenar e o servidor serializar um milhão de linhas numa única requisição; é um ataque de negação de serviço com uma linha de curl. Limite padrão, limite máximo e validação são a regra para qualquer listagem pública. O `min` embutido (Go 1.21) dispensa o `if`. Como `limite` nunca passa de 100, a conversão para `int32` não transborda.
+
+A consulta junta `posts` e `inscricoes` pelo `feed_id` e filtra pelo usuário. Quem não segue nada recebe `[]`, quem segue dois feeds recebe os posts dos dois intercalados por data. O `posts.id DESC` no `ORDER BY` desempata posts com a mesma data e deixa a ordem determinística, detalhe que a próxima seção torna essencial.
+
+```bash
+curl -s "localhost:8080/v1/posts?limite=2" -H "Authorization: ApiKey $CHAVE"
+# [{"id":"...","titulo":"Show HN: ...","descricao":null,"publicado_em":"2026-11-23T14:05:00Z",...},
+#  {"id":"...","titulo":"...","descricao":"Texto curto","publicado_em":"2026-11-23T11:40:00Z",...}]
+
+curl -s -i "localhost:8080/v1/posts?limite=abc" -H "Authorization: ApiKey $CHAVE"
+# HTTP/1.1 400 Bad Request
+```
+
+## A próxima página: OFFSET ou cursor
+
+Com `?limite=` o cliente vê os 20 posts mais recentes, mas não tem como pedir os 20 seguintes. A resposta mais comum é `OFFSET`: `LIMIT 20 OFFSET 40` para a terceira página. Ela tem dois problemas que aparecem justamente num agregador.
+
+O primeiro é desempenho. Para pular 40 linhas, o banco precisa produzir e descartar 40 linhas. Na página 500, descarta 10 mil. O custo cresce com o número da página.
+
+O segundo é consistência. O scraper insere posts novos a cada minuto. Se três posts chegam enquanto o usuário lê a página 1, a página 2 começa três posições "atrasada" e repete os três últimos posts que ele já viu. Se posts forem removidos, outros são pulados sem aviso.
+
+A **paginação por cursor** (keyset) troca "pule N linhas" por "continue depois deste post". O cursor é a chave de ordenação do último item da página, o par `(publicado_em, id)`, e a próxima página é tudo que vem depois dele na mesma ordem:
+
+```sql
+-- sql/queries/posts.sql (acrescente)
+-- name: PostsDoUsuarioAntesDe :many
+SELECT posts.* FROM posts
+JOIN inscricoes ON inscricoes.feed_id = posts.feed_id
+WHERE inscricoes.usuario_id = sqlc.arg(usuario_id)
+  AND (posts.publicado_em, posts.id)
+      < (sqlc.arg(cursor_publicado_em)::timestamp, sqlc.arg(cursor_id)::uuid)
+ORDER BY posts.publicado_em DESC, posts.id DESC
+LIMIT sqlc.arg(limite);
+```
+
+A comparação de tuplas `(a, b) < (x, y)` significa "a menor que x, ou a igual a x e b menor que y", exatamente a ordem do `ORDER BY`. Com o índice certo, o banco salta direto para o ponto do cursor, e a página 500 custa o mesmo que a página 2. Posts novos entram antes do cursor e não deslocam nada. Os `sqlc.arg(...)` dão nomes legíveis aos parâmetros (`CursorPublicadoEm`, `CursorID`, `Limite`); o sqlc não aceita misturar parâmetros nomeados com `$1` na mesma query.
+
+O desempate por `id` é obrigatório: dois posts com o mesmo `publicado_em` (comum quando um feed publica vários itens no mesmo segundo) seriam pulados ou repetidos se o cursor fosse só a data.
+
+Para o cliente, o cursor deve ser opaco: uma string que ele devolve sem interpretar. Assim você pode mudar o formato interno sem quebrar ninguém.
+
+```go
+// cursor.go
+package main
+
+import (
+	"encoding/base64"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+var errCursorInvalido = errors.New("cursor inválido")
+
+func codificarCursor(p database.Post) string {
+	bruto := p.PublicadoEm.Format(time.RFC3339Nano) + "|" + p.ID.String()
+	return base64.RawURLEncoding.EncodeToString([]byte(bruto))
+}
+
+func decodificarCursor(cursor string) (time.Time, uuid.UUID, error) {
+	bruto, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return time.Time{}, uuid.Nil, errCursorInvalido
+	}
+	textoData, textoID, ok := strings.Cut(string(bruto), "|")
+	if !ok {
+		return time.Time{}, uuid.Nil, errCursorInvalido
+	}
+	data, err := time.Parse(time.RFC3339Nano, textoData)
+	if err != nil {
+		return time.Time{}, uuid.Nil, errCursorInvalido
+	}
+	id, err := uuid.Parse(textoID)
+	if err != nil {
+		return time.Time{}, uuid.Nil, errCursorInvalido
+	}
+	return data, id, nil
+}
+```
+
+No handler, quando a página veio cheia, o link para a próxima vai no header `Link` (o mesmo padrão que a API do GitHub usa), e o corpo continua sendo a lista:
+
+```go
+// handler_post.go (trecho da versão com cursor)
+if len(posts) == limite {
+	proximo := codificarCursor(posts[len(posts)-1])
+	w.Header().Set("Link", fmt.Sprintf(`</v1/posts?limite=%d&cursor=%s>; rel="next"`, limite, proximo))
+}
+responderJSON(w, http.StatusOK, converterPosts(posts))
+```
+
+O header precisa ser definido antes de `responderJSON`, porque depois que o status é escrito os headers não podem mais mudar. O `agregador` mantém `GET /v1/posts?limite=` como contrato do Nível 1; integrar o cursor ao handler é o exercício 4.
+
+<Callout type="tip" title="Keyset não serve para tudo">
+O cursor não permite saltar para "a página 37", só avançar (ou voltar, com a comparação invertida). Para feeds, timelines e rolagem infinita isso é exatamente o que se quer. Para uma tabela administrativa com numeração de páginas e poucos milhares de linhas, `OFFSET` continua aceitável.
+</Callout>
+
+## O agregador no fim do Nível 1
+
+| Rota | Autenticada | O que faz |
+|---|---|---|
+| `GET /v1/healthz` | não | prontidão |
+| `POST /v1/usuarios` | não | cria usuário e devolve a chave |
+| `GET /v1/usuarios` | sim | usuário dono da chave |
+| `POST /v1/feeds` | sim | cria feed e inscreve o dono |
+| `GET /v1/feeds` | não | lista feeds |
+| `POST`, `GET /v1/inscricoes` | sim | inscreve e lista inscrições |
+| `DELETE /v1/inscricoes/{inscricaoID}` | sim | cancela inscrição |
+| `GET /v1/posts?limite=` | sim | posts dos feeds seguidos |
+
+Seis migrações, onze queries (doze com a do cursor), um scraper concorrente e uma API com autenticação: é um serviço completo, que você pode deixar rodando e usar no dia a dia.
+
+## O que esta versão ainda não faz
+
+Tudo foi testado com curl e olhos humanos; não existe um teste automatizado sequer, e qualquer mudança pode quebrar uma rota sem ninguém notar. Os erros do banco ainda são classificados por texto, o scraper não para de forma limpa, a chave de API fica em texto puro. O Nível 2 começa pelos testes: table-driven, com `httptest` e um `Querier` falso que dispensa o banco, porque é a rede de proteção que torna seguras todas as mudanças seguintes.
+
+## Na entrevista
+
+**Por que não usar string vazia no lugar de NULL?** Porque "não informado" e "informado vazio" são informações diferentes, e misturar as duas obriga toda consulta a tratar dois casos. `sql.NullString` no Go e `*string` no JSON preservam a distinção até o cliente.
+
+**Como o Go representa formatos de data?** Com um layout escrito usando a data de referência `Mon Jan 2 15:04:05 MST 2006`. Constantes como `time.RFC1123Z` e `time.RFC3339` cobrem os formatos padrão.
+
+**Como você trata inserções duplicadas num job que roda periodicamente?** Uma restrição `UNIQUE` garante a integridade, e o código trata a violação como caso esperado, de preferência pelo código SQLSTATE `23505` ou evitando o erro com `ON CONFLICT DO NOTHING`.
+
+**Qual o problema da paginação por OFFSET?** O custo cresce com o deslocamento, porque o banco produz e descarta as linhas puladas, e inserções concorrentes deslocam as páginas, gerando itens repetidos ou pulados.
+
+**Como funciona a paginação keyset?** A página seguinte é definida pelos valores de ordenação do último item (`WHERE (data, id) < (cursor)`), com um desempate único. Usa índice, tem custo constante por página e é estável diante de inserções.
+
+## Pratique
+
+1. Aplique a migração 006, rode o servidor e confira no `psql` quantos posts cada feed gerou. Rode de novo e confirme que o número não muda e que o log não mostra duplicatas.
+2. Escreva no `main`, temporariamente, chamadas a `parsearData` com cinco datas reais copiadas de feeds diferentes. Acrescente a `layoutsData` o formato que faltar.
+3. Faça `GET /v1/posts` aceitar `?feed_id=` para filtrar por um feed seguido, com uma query nova `PostsDoUsuarioPorFeed`.
+4. Integre o cursor: `handlerPostsDoUsuario` lê `?cursor=`, valida com `decodificarCursor` (400 se inválido), usa `PostsDoUsuarioAntesDe` quando houver cursor e devolve o header `Link`. Percorra todas as páginas com curl e confira que nenhum post se repete enquanto o scraper insere novos.
+5. Rode `EXPLAIN ANALYZE` na query de `OFFSET 5000` e na de keyset com um cursor equivalente, depois de inserir alguns milhares de posts com `generate_series`. Compare os tempos.
+
+<Quiz question="Um item RSS chega sem descrição. Como o campo Descricao deve ser preenchido?" options={["sql.NullString com String vazia e Valid true","sql.NullString com Valid false","Com o título do post","Com a string null"]} answer={1} explanation="Valid false grava NULL no banco. Valid true com string vazia criaria uma segunda forma de representar a ausência, quebrando consultas com IS NULL." />
+
+<Quiz question="Por que a ordenação dos posts inclui posts.id DESC depois de publicado_em?" options={["Para desempatar posts com a mesma data e tornar a ordem determinística, o que a paginação por cursor exige","Porque o PostgreSQL não ordena por TIMESTAMP sozinho","Para que posts mais antigos apareçam primeiro","Porque o índice só funciona com duas colunas"]} answer={0} explanation="Sem desempate, posts com a mesma data podem trocar de posição entre consultas, e um cursor baseado só na data pularia ou repetiria itens." />
+
+<Quiz question="Qual a vantagem principal da paginação keyset sobre OFFSET num feed que recebe posts novos o tempo todo?" options={["Permite pular direto para qualquer página","Dispensa índices","Mantém custo constante por página e não repete nem pula itens quando há inserções","Funciona sem ORDER BY"]} answer={2} explanation="O cursor aponta para um item, não para uma posição. Inserções antes dele não deslocam a página seguinte, e o índice leva direto ao ponto de partida." />
+
+## Base no CodeForge
+
+- [Go: Scraper concorrente de feeds RSS](/learn/carreira-go/go-scraper-concorrente-rss): o scraper que este capítulo faz salvar os posts.
+- [Ordenação e paginação](/learn/sql/ordenacao-e-paginacao): `ORDER BY`, `OFFSET` e keyset em profundidade.
+- [Operadores e NULL](/learn/sql/operadores-e-null): a lógica de três valores por trás do `NULL`.
+- [Índices](/learn/sql/indices): índices compostos e a ordem das colunas.
+- [Checkpoint do Nível 1](/learn/carreira-go/checkpoint-nivel-1): revisão e desafio sobre o agregador completo.
+- [Go: Testes table-driven, subtestes e httptest](/learn/carreira-go/go-testes-table-driven-httptest): o primeiro passo do Nível 2.
+
+## Referências
+
+- [Pacote database/sql: NullString e Null](https://pkg.go.dev/database/sql#NullString)
+- [Pacote time: layouts e Parse](https://pkg.go.dev/time#pkg-constants)
+- [sqlc: parâmetros nomeados com sqlc.arg](https://docs.sqlc.dev/en/latest/howto/named_parameters.html)
+- [PostgreSQL: comparação de linhas](https://www.postgresql.org/docs/17/functions-comparisons.html#ROW-WISE-COMPARISON)
+- [RFC 8288: o header Link](https://www.rfc-editor.org/rfc/rfc8288)

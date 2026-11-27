@@ -1,0 +1,413 @@
+---
+title: "Go: Erros avançados com wrapping, errors.Is e errors.As"
+kind: lesson
+---
+
+Uma API que responde 500 para tudo empurra o diagnóstico para o cliente. Quem tenta se inscrever duas vezes no mesmo feed recebe "erro interno" e não sabe se deve tentar de novo; quem apaga uma inscrição que não existe recebe 204 e acha que deu certo; e quem lê o log às três da manhã encontra `sql: no rows in result set` sem saber em qual consulta, de qual rota. O problema não é a falta de erros, é a falta de **informação estruturada** neles: de onde vieram, o que significam para o negócio e o que o cliente deve fazer.
+
+Desde o Go 1.13 a linguagem tem as ferramentas para isso: embrulhar um erro com `%w` preserva a causa original, `errors.Is` procura um erro específico na cadeia e `errors.As` extrai um tipo concreto dela. Aqui o `agregador` ganha erros sentinela de domínio, traduz as falhas do PostgreSQL (linha ausente, `UNIQUE` violado, chave estrangeira inexistente) em 404 e 409, valida a entrada acumulando todos os problemas com `errors.Join` e para de comparar texto de mensagem no scraper.
+
+**Você vai aprender:**
+
+- Embrulhar erros com `fmt.Errorf` e `%w`, inclusive mais de um ao mesmo tempo, e quando não embrulhar
+- Usar `errors.Is` para erros sentinela e `errors.As` para tipos como `*pgconn.PgError`
+- Traduzir `sql.ErrNoRows` e os códigos `23505` e `23503` do PostgreSQL em erros de domínio
+- Acumular erros de validação com `errors.Join` e um tipo de erro próprio
+- Padronizar as respostas de erro da API e conhecer o formato problem details (RFC 9457)
+
+## A cadeia de erros
+
+Um erro em Go é qualquer valor com o método `Error() string`. Desde o Go 1.13, um erro também pode **embrulhar** outro, expondo um método `Unwrap() error`. O jeito mais comum de criar um erro embrulhado é o verbo `%w` do `fmt.Errorf`:
+
+```go
+// exemplo isolado
+dados, err := io.ReadAll(resp.Body)
+if err != nil {
+	return fmt.Errorf("lendo o corpo de %s: %w", url, err)
+}
+```
+
+O texto ganha contexto (`lendo o corpo de https://...: unexpected EOF`) e a causa continua acessível por programa. Cada camada acrescenta o que sabe, e a mensagem final se lê da esquerda para a direita como uma pilha de chamadas: `scraper: buscando https://blog.exemplo/rss: lendo o corpo: unexpected EOF`. A convenção é mensagem em minúsculas, sem ponto final e sem "erro ao", porque ela vai ser concatenada com outras.
+
+Com `%v` no lugar de `%w`, o texto é o mesmo, mas a cadeia se rompe: o erro original vira só uma string. Essa é uma decisão de projeto, não um detalhe:
+
+- **Use `%w`** quando quem chama pode querer reagir à causa (`context.DeadlineExceeded`, `sql.ErrNoRows`, um erro de domínio seu).
+- **Use `%v`** quando a causa é detalhe de implementação que você não quer transformar em contrato. Se o pacote `feeds` embrulha `sql.ErrNoRows` com `%w`, quem o usa passa a depender de ele usar `database/sql`, e trocar de driver vira mudança incompatível.
+
+Desde o Go 1.20, `fmt.Errorf` aceita vários `%w` na mesma chamada, e o erro resultante embrulha todos. Isso permite marcar um erro do driver com um significado de domínio sem perder a causa técnica, como você vai ver logo abaixo.
+
+## errors.Is e errors.As
+
+`errors.Is(err, alvo)` percorre a cadeia (seguindo `Unwrap`) e responde se algum elo é igual a `alvo`. Serve para **erros sentinela**: valores fixos, criados uma vez no pacote, como `sql.ErrNoRows`, `io.EOF` e `context.Canceled`.
+
+```go
+// exemplo isolado
+if errors.Is(err, sql.ErrNoRows) { // funciona mesmo se err foi embrulhado 3 vezes
+	// ...
+}
+if err == sql.ErrNoRows { // só funciona se ninguém embrulhou: evite
+	// ...
+}
+```
+
+`errors.As(err, &alvo)` percorre a mesma cadeia procurando um elo **do tipo** de `alvo` e, se achar, o atribui. Serve para erros que carregam dados. O driver `pgx` devolve falhas do PostgreSQL como `*pgconn.PgError`, com o código SQLSTATE, o nome da restrição violada e a mensagem do servidor:
+
+```go
+// exemplo isolado
+var pgErr *pgconn.PgError
+if errors.As(err, &pgErr) {
+	fmt.Println(pgErr.Code)           // 23505
+	fmt.Println(pgErr.ConstraintName) // inscricoes_usuario_id_feed_id_key
+}
+```
+
+<Callout type="warning" title="O alvo de errors.As é um ponteiro para o tipo do erro">
+Como `PgError` implementa `error` com receiver de ponteiro, o tipo do erro é `*pgconn.PgError`, e o alvo é um ponteiro para isso: `var pgErr *pgconn.PgError` seguido de `errors.As(err, &pgErr)`. Declarar `var pgErr pgconn.PgError` (sem asterisco) faz `errors.As` entrar em pânico, porque esse tipo não implementa `error`; o `go vet` acusa esse erro na verificação `errorsas`.
+</Callout>
+
+## Erros de domínio e a tradução do banco
+
+Os handlers não devem conhecer códigos do PostgreSQL. Eles falam a língua do negócio: "não encontrado", "já existe", "entrada inválida". Um arquivo novo concentra esses erros sentinela e a função que traduz as falhas do banco para eles:
+
+```go
+// erros.go
+package main
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// Erros sentinela do domínio. Os handlers escolhem o status HTTP olhando
+// para eles, nunca para erros do driver.
+var (
+	ErrNaoEncontrado   = errors.New("não encontrado")
+	ErrJaExiste        = errors.New("já existe")
+	ErrEntradaInvalida = errors.New("entrada inválida")
+)
+
+// Códigos SQLSTATE do PostgreSQL.
+const (
+	codigoViolacaoUnique = "23505" // unique_violation
+	codigoViolacaoFK     = "23503" // foreign_key_violation
+)
+
+// traduzirErroBanco marca erros do banco com um erro de domínio, sem perder a causa.
+func traduzirErroBanco(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: %w", ErrNaoEncontrado, err)
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case codigoViolacaoUnique:
+			return fmt.Errorf("%w (restrição %s): %w", ErrJaExiste, pgErr.ConstraintName, err)
+		case codigoViolacaoFK:
+			return fmt.Errorf("%w (restrição %s): %w", ErrNaoEncontrado, pgErr.ConstraintName, err)
+		}
+	}
+	return err
+}
+
+// responderErroInterno registra a causa completa e devolve ao cliente
+// uma mensagem genérica: detalhes do banco nunca saem na resposta.
+func responderErroInterno(w http.ResponseWriter, r *http.Request, err error) {
+	log.Printf("erro interno em %s %s: %v", r.Method, r.URL.Path, err)
+	responderErro(w, http.StatusInternalServerError, "erro interno do servidor")
+}
+```
+
+O erro devolvido por `traduzirErroBanco` embrulha dois elos ao mesmo tempo: `errors.Is(err, ErrJaExiste)` é verdadeiro, e `errors.As(err, &pgErr)` continua achando o erro original para quem precisar do nome da restrição. A violação de chave estrangeira vira "não encontrado" porque, no `agregador`, ela só acontece quando alguém tenta se inscrever num `feed_id` que não existe.
+
+<Callout type="warning" title="A mensagem do driver não vai para o cliente">
+`ERROR: duplicate key value violates unique constraint "feeds_url_key" (SQLSTATE 23505)` revela nome de tabela, de restrição e às vezes o próprio valor duplicado. Responder `err.Error()` ao cliente vaza a estrutura do banco e ajuda quem procura brechas. A regra do `agregador`: o cliente recebe uma mensagem escrita por você, e o erro completo vai para o log.
+</Callout>
+
+## Do erro ao status HTTP
+
+Com a tradução pronta, cada handler decide o status com um `switch` sobre `errors.Is`. A inscrição em um feed tem três desfechos possíveis além do sucesso:
+
+```go
+// handler_inscricao.go
+func (apiCfg *apiConfig) handlerCriarInscricao(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+	type parametros struct {
+		FeedID uuid.UUID `json:"feed_id"`
+	}
+	var params parametros
+	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+		responderErro(w, http.StatusBadRequest, "JSON inválido")
+		return
+	}
+
+	agora := time.Now().UTC()
+	inscricao, err := apiCfg.DB.CriarInscricao(r.Context(), database.CriarInscricaoParams{
+		ID:           uuid.New(),
+		CriadoEm:     agora,
+		AtualizadoEm: agora,
+		UsuarioID:    usuario.ID,
+		FeedID:       params.FeedID,
+	})
+	switch err := traduzirErroBanco(err); {
+	case errors.Is(err, ErrJaExiste):
+		responderErro(w, http.StatusConflict, "você já está inscrito neste feed")
+	case errors.Is(err, ErrNaoEncontrado):
+		responderErro(w, http.StatusNotFound, "feed não encontrado")
+	case err != nil:
+		responderErroInterno(w, r, err)
+	default:
+		responderJSON(w, http.StatusCreated, converterInscricao(inscricao))
+	}
+}
+```
+
+O `switch err := traduzirErroBanco(err); { ... }` é o `switch` com inicialização e sem expressão: cada `case` é uma condição booleana, avaliada de cima para baixo. A ordem importa: o caso genérico `err != nil` vem depois dos específicos.
+
+A exclusão tem um problema diferente. `DELETE` sem linhas afetadas não é erro para o banco, então a versão do Nível 1 responde sucesso mesmo quando a inscrição não existe ou é de outra pessoa. A query passa de `:exec` para `:execrows`, e o sqlc gera um método que devolve `(int64, error)` com o número de linhas afetadas:
+
+```sql
+-- sql/queries/inscricoes.sql
+-- name: ExcluirInscricao :execrows
+DELETE FROM inscricoes WHERE id = $1 AND usuario_id = $2;
+```
+
+```go
+// handler_inscricao.go
+func (apiCfg *apiConfig) handlerExcluirInscricao(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+	inscricaoID, err := uuid.Parse(chi.URLParam(r, "inscricaoID"))
+	if err != nil {
+		responderErro(w, http.StatusBadRequest, "ID de inscrição inválido")
+		return
+	}
+
+	linhas, err := apiCfg.DB.ExcluirInscricao(r.Context(), database.ExcluirInscricaoParams{
+		ID:        inscricaoID,
+		UsuarioID: usuario.ID,
+	})
+	if err != nil {
+		responderErroInterno(w, r, fmt.Errorf("excluindo inscrição %s: %w", inscricaoID, err))
+		return
+	}
+	if linhas == 0 {
+		responderErro(w, http.StatusNotFound, "inscrição não encontrada")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+```
+
+A inscrição de outro usuário também recebe 404, e não 403, de propósito: responder "proibido" confirmaria que aquele ID existe. Depois de mudar a query, rode `sqlc generate`; o compilador aponta o Querier falso dos testes, que precisa da assinatura nova.
+
+O `middlewareAuth` do Nível 1 já fazia essa distinção com `errors.Is(err, sql.ErrNoRows)`: chave inexistente é 401, banco fora do ar é 500. É o mesmo raciocínio, agora aplicado à API inteira.
+
+## Validação com errors.Join e um tipo próprio
+
+Validar campo a campo com `return` no primeiro problema obriga o cliente a descobrir os erros um por vez. `errors.Join` (Go 1.20) junta vários erros num só, que embrulha todos e imprime um por linha. Com um tipo de erro que carrega o campo, a API devolve a lista completa:
+
+```go
+// validacao.go
+package main
+
+import (
+	"errors"
+	"net/url"
+	"strings"
+)
+
+type ErroValidacao struct {
+	Campo  string
+	Motivo string
+}
+
+func (e *ErroValidacao) Error() string { return e.Campo + ": " + e.Motivo }
+
+// Unwrap liga todo erro de validação ao sentinela ErrEntradaInvalida.
+func (e *ErroValidacao) Unwrap() error { return ErrEntradaInvalida }
+
+func validarNovoFeed(nome, endereco string) error {
+	var erros []error
+	if strings.TrimSpace(nome) == "" {
+		erros = append(erros, &ErroValidacao{Campo: "nome", Motivo: "é obrigatório"})
+	}
+	u, err := url.Parse(endereco)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		erros = append(erros, &ErroValidacao{Campo: "url", Motivo: "deve ser uma URL http ou https absoluta"})
+	}
+	return errors.Join(erros...) // nil quando a lista está vazia
+}
+
+// errosDeValidacao percorre a árvore de erros (inclusive os juntados) e
+// devolve todos os *ErroValidacao encontrados.
+func errosDeValidacao(err error) []*ErroValidacao {
+	switch e := err.(type) {
+	case *ErroValidacao:
+		return []*ErroValidacao{e}
+	case interface{ Unwrap() []error }:
+		var todos []*ErroValidacao
+		for _, filho := range e.Unwrap() {
+			todos = append(todos, errosDeValidacao(filho)...)
+		}
+		return todos
+	case interface{ Unwrap() error }:
+		return errosDeValidacao(e.Unwrap())
+	}
+	return nil
+}
+```
+
+Três detalhes merecem atenção. O método `Unwrap` faz qualquer `*ErroValidacao` responder `true` a `errors.Is(err, ErrEntradaInvalida)`, mesmo dentro de um `errors.Join`, porque `errors.Is` também percorre a lista devolvida por `Unwrap() []error`. `errors.As` sozinho não resolve o caso de vários erros: ele para no primeiro elo que casa, por isso `errosDeValidacao` caminha pela árvore. E a ordem do `type switch` importa, porque `*ErroValidacao` também satisfaz `interface{ Unwrap() error }`.
+
+O formato de erro da API, `{"erro": "..."}` desde o Nível 1, ganha um campo opcional com os detalhes:
+
+```go
+// json.go
+type respostaErro struct {
+	Erro     string   `json:"erro"`
+	Detalhes []string `json:"detalhes,omitempty"`
+}
+
+func responderErroValidacao(w http.ResponseWriter, err error) {
+	var detalhes []string
+	for _, v := range errosDeValidacao(err) {
+		detalhes = append(detalhes, v.Error())
+	}
+	responderJSON(w, http.StatusUnprocessableEntity, respostaErro{
+		Erro:     "entrada inválida",
+		Detalhes: detalhes,
+	})
+}
+```
+
+No `handlerCriarFeed`, a validação vem logo depois da decodificação, e a URL duplicada vira 409:
+
+```go
+// handler_feed.go (trecho)
+if err := validarNovoFeed(params.Nome, params.URL); err != nil {
+	responderErroValidacao(w, err)
+	return
+}
+feed, err := apiCfg.DB.CriarFeed(r.Context(), paramsFeed)
+if errors.Is(traduzirErroBanco(err), ErrJaExiste) {
+	responderErro(w, http.StatusConflict, "já existe um feed com essa URL")
+	return
+}
+if err != nil {
+	responderErroInterno(w, r, err)
+	return
+}
+```
+
+```bash
+curl -s -X POST localhost:8080/v1/feeds -H "Authorization: ApiKey $CHAVE" \
+  -d '{"nome":"","url":"ftp://x"}'
+# {"erro":"entrada inválida","detalhes":["nome: é obrigatório","url: deve ser uma URL http ou https absoluta"]}
+```
+
+O código 400 fica para requisições malformadas (JSON quebrado) e o 422 para requisições bem formadas com valores inválidos. Algumas equipes usam 400 para os dois; o importante é ser consistente e documentar, o que o capítulo de OpenAPI faz.
+
+<Callout type="warning" title="Ponteiro nil dentro de uma interface não é nil">
+Se `validarNovoFeed` fosse declarada como `func validarNovoFeed(...) *ErroValidacao` e o chamador fizesse `var err error = validarNovoFeed(...)`, um retorno `nil` viraria uma interface com tipo `*ErroValidacao` e valor nil, e `err != nil` seria **verdadeiro**. Funções que podem falhar devolvem o tipo `error`, nunca um ponteiro para o tipo concreto. Esse é um dos erros mais citados em entrevistas de Go.
+</Callout>
+
+## O scraper sem comparar texto
+
+O `salvarPost` do Nível 1 ignorava posts repetidos procurando "duplicate key" no texto do erro. Essa comparação quebra com uma tradução da mensagem, uma versão nova do PostgreSQL ou uma troca de driver. O código SQLSTATE é estável e documentado:
+
+```go
+// scraper.go (trecho de salvarPost)
+_, err := db.CriarPost(ctx, params)
+switch err := traduzirErroBanco(err); {
+case err == nil:
+case errors.Is(err, ErrJaExiste):
+	// O post já foi salvo numa rodada anterior: comportamento esperado, sem log.
+case errors.Is(err, context.Canceled):
+	// Desligamento em andamento: o post entra na próxima execução.
+default:
+	log.Printf("scraper: salvando post %q: %v", item.Link, err)
+}
+```
+
+<Callout type="tip" title="Melhor ainda: não gerar o erro">
+Para o caso do scraper, o SQL resolve sem exceção: `INSERT ... ON CONFLICT (url) DO NOTHING`. A query deixa de falhar com posts repetidos, e o banco não registra um erro a cada item já conhecido. Tratar `23505` continua necessário onde o conflito é informação para o usuário, como na inscrição duplicada.
+</Callout>
+
+## Problem details: a RFC 9457
+
+O `{"erro": "..."}` resolve para um cliente que você controla. Para APIs públicas existe um padrão, o problem details (RFC 9457, que substituiu a RFC 7807), com tipo de mídia `application/problem+json` e campos definidos:
+
+```go
+// problema.go (alternativa, não adotada como padrão no agregador)
+type problema struct {
+	Tipo      string `json:"type"`     // URI que identifica o tipo de problema
+	Titulo    string `json:"title"`    // resumo legível, igual para todas as ocorrências
+	Status    int    `json:"status"`   // repete o status HTTP
+	Detalhe   string `json:"detail"`   // explicação desta ocorrência
+	Instancia string `json:"instance"` // URI desta ocorrência, como o caminho
+}
+
+func responderProblema(w http.ResponseWriter, r *http.Request, status int, tipo, titulo, detalhe string) {
+	dados, err := json.Marshal(problema{tipo, titulo, status, detalhe, r.URL.Path})
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	w.Write(dados) // falha aqui significa cliente desconectado: não há a quem avisar
+}
+```
+
+O ganho é interoperabilidade: bibliotecas de cliente e gateways reconhecem o formato. O custo é migrar clientes existentes. O `agregador` mantém `{"erro", "detalhes"}`, que já está documentado e testado, e a escolha fica registrada no contrato OpenAPI. Num projeto novo e público, comece com problem details.
+
+## O que esta versão ainda não faz
+
+Os erros agora dizem o que aconteceu, mas o log continua sendo `log.Printf` em texto livre: não dá para filtrar por rota, correlacionar as linhas de uma mesma requisição nem mudar o nível de detalhe sem recompilar. E as configurações (porta, URL do banco, intervalo do scraper) estão espalhadas em `os.Getenv` e constantes. O próximo capítulo cria o pacote `internal/config` e troca o `log` pelo `log/slog`, com um middleware que registra cada requisição com request ID e status.
+
+## Na entrevista
+
+**Qual a diferença entre %w e %v no fmt.Errorf?** `%w` embrulha o erro: o texto é incluído e a causa continua acessível por `errors.Is` e `errors.As`. `%v` só copia o texto, rompendo a cadeia. Usar `%w` transforma a causa em parte do contrato da função.
+
+**Quando usar errors.Is e quando usar errors.As?** `errors.Is` compara elos da cadeia com um valor sentinela, como `sql.ErrNoRows`. `errors.As` procura um elo de um tipo e o extrai, para ler dados como o código de um `*pgconn.PgError`.
+
+**Como você transforma erros do banco em respostas HTTP?** Traduzindo-os numa camada só para erros de domínio (não encontrado, já existe, entrada inválida) e escolhendo o status a partir deles: 404, 409, 422. Detalhes do banco vão para o log, e o cliente recebe uma mensagem própria.
+
+**Por que uma função que devolve *MeuErro nil pode gerar err != nil?** Porque uma interface só é nil quando tipo e valor são nil. Atribuir um ponteiro nil tipado a uma variável `error` cria uma interface com tipo e valor nil, que é diferente de nil. Funções devem declarar o retorno como `error`.
+
+**O que faz errors.Join?** Combina vários erros num só, que imprime um por linha e implementa `Unwrap() []error`, de modo que `errors.Is` e `errors.As` encontram qualquer um deles. É útil em validação e em limpezas que podem falhar em mais de um ponto.
+
+## Pratique
+
+1. Escreva testes table-driven para `traduzirErroBanco` com `sql.ErrNoRows`, um `&pgconn.PgError{Code: "23505"}` embrulhado duas vezes com `%w`, um `23503`, um erro qualquer e `nil`, conferindo `errors.Is` com cada sentinela.
+2. Ajuste o Querier falso dos testes para a nova assinatura de `ExcluirInscricao` e cubra os casos 204, 404 (inscrição de outro usuário) e 500.
+3. Troque a query `CriarPost` para usar `ON CONFLICT (url) DO NOTHING` e simplifique `salvarPost`. Explique no commit por que `:one` deixa de servir e qual anotação do sqlc você usou.
+4. Adicione ao `validarNovoFeed` um limite de 200 caracteres para o nome e um teste que confere que uma entrada com os três problemas devolve três detalhes.
+5. Implemente `responderProblema` numa branch e faça `GET /v1/inscricoes/x` devolver problem details. Compare as duas respostas e anote o que um cliente ganharia com a troca.
+
+<Quiz question="err foi criado com fmt.Errorf('salvando: %w', pgErr), onde pgErr é *pgconn.PgError. Qual chamada encontra o código SQLSTATE?" options={["err.(*pgconn.PgError).Code","errors.Is(err, pgconn.PgError)","var alvo *pgconn.PgError; errors.As(err, &alvo); alvo.Code","strings.Contains(err.Error(), '23505')"]} answer={2} explanation="errors.As percorre a cadeia e atribui ao alvo o primeiro elo do tipo *pgconn.PgError. A type assertion direta falha porque err é o erro embrulhado, não o PgError." />
+
+<Quiz question="Qual status o agregador devolve ao excluir uma inscrição que pertence a outro usuário?" options={["404, para não revelar que o ID existe","403, porque o usuário não tem permissão","204, porque o DELETE não falhou","409, porque há conflito de dono"]} answer={0} explanation="A query filtra por id e usuario_id, então zero linhas afetadas cobre os dois casos. Responder 403 confirmaria a existência do recurso para quem está sondando IDs." />
+
+<Quiz question="O que errors.Join(nil, nil) devolve?" options={["Um erro com texto vazio","Um erro que embrulha dois nil","nil","Entra em pânico"]} answer={2} explanation="errors.Join descarta os nil e devolve nil quando não sobra nenhum erro, o que permite juntar uma lista de validações possivelmente vazia sem testes extras." />
+
+## Base no CodeForge
+
+- [Go: Erros como valores](/learn/carreira-go/go-erros-como-valores): a interface `error` e os erros personalizados da Base.
+- [Erros](/learn/go/erros): referência rápida de `errors.New`, `Is` e `As`.
+- [Interfaces](/learn/go/interfaces): por que uma interface com ponteiro nil não é nil.
+- [Tipos e restrições](/learn/sql/tipos-e-restricoes): as restrições `UNIQUE` e de chave estrangeira que geram os códigos 23505 e 23503.
+- [Go: Configuração por ambiente e logging estruturado com slog](/learn/carreira-go/go-configuracao-logging-slog): o próximo capítulo.
+
+## Referências
+
+- [Working with Errors in Go 1.13](https://go.dev/blog/go1.13-errors)
+- [Pacote errors](https://pkg.go.dev/errors)
+- [Pacote pgconn: PgError](https://pkg.go.dev/github.com/jackc/pgx/v5/pgconn#PgError)
+- [PostgreSQL: códigos de erro](https://www.postgresql.org/docs/17/errcodes-appendix.html)
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)

@@ -1,0 +1,358 @@
+---
+title: "Go: Scraper concorrente de feeds RSS"
+kind: lesson
+---
+
+Até agora o `agregador` só reage: espera uma requisição, consulta o banco e responde. O trabalho que dá sentido ao projeto, visitar cada feed cadastrado e descobrir o que há de novo, não tem requisição nenhuma por trás. Ele precisa acontecer sozinho, de tempos em tempos, sem travar a API e sem baixar trezentos feeds um depois do outro, porque cada download leva centenas de milissegundos esperando a rede, e um servidor lento do outro lado não pode atrasar todos os demais.
+
+Este é o capítulo em que a concorrência do Nível 1 sai dos exemplos e entra no projeto. A tabela `feeds` ganha a coluna `ultima_busca_em`, duas queries escolhem os feeds mais desatualizados e os marcam como buscados, `rss.go` baixa e interpreta o XML, e `scraper.go` roda numa goroutine de fundo: um ticker dispara a cada intervalo, um lote de feeds é baixado em paralelo e um `sync.WaitGroup` espera o lote terminar antes do próximo.
+
+**Você vai aprender:**
+
+- Adicionar uma coluna que aceita nulo e ordenar com `NULLS FIRST` para montar uma fila justa no banco
+- Decodificar XML com `encoding/xml` e tags de struct, como você faz com JSON
+- Fazer requisições HTTP de saída com timeout, limite de tamanho e verificação de status
+- Rodar um job periódico com `time.Ticker` que dispara já na primeira volta
+- Buscar vários feeds ao mesmo tempo com goroutines e `sync.WaitGroup` (incluindo o `wg.Go` do Go 1.25)
+
+## Migração 005: quando cada feed foi buscado
+
+```sql
+-- sql/schema/005_feeds_ultima_busca.sql
+-- +goose Up
+ALTER TABLE feeds ADD COLUMN ultima_busca_em TIMESTAMP NULL;
+
+-- +goose Down
+ALTER TABLE feeds DROP COLUMN ultima_busca_em;
+```
+
+Desta vez a coluna aceita nulo e não tem padrão, e isso é intencional: `NULL` significa "nunca foi buscado", uma informação diferente de qualquer data. Como `NULL` é permitido, adicionar a coluna numa tabela com linhas não dá erro, e o PostgreSQL nem precisa reescrever a tabela. `CriarFeed` não muda: feeds novos nascem com `ultima_busca_em` nulo.
+
+No Go, o sqlc representa a coluna como `sql.NullTime`, uma struct com `Time time.Time` e `Valid bool`. O valor zero de `time.Time` (1º de janeiro do ano 1) não serve para representar "nunca", porque é uma data válida; daí o campo `Valid`.
+
+## A fila de busca no banco
+
+```sql
+-- sql/queries/feeds.sql (acrescente)
+-- name: ProximosFeedsParaBuscar :many
+SELECT * FROM feeds
+ORDER BY ultima_busca_em ASC NULLS FIRST
+LIMIT $1;
+
+-- name: MarcarFeedBuscado :one
+UPDATE feeds
+SET ultima_busca_em = NOW() AT TIME ZONE 'UTC',
+    atualizado_em   = NOW() AT TIME ZONE 'UTC'
+WHERE id = $1
+RETURNING *;
+```
+
+`ProximosFeedsParaBuscar` implementa uma fila sem estrutura extra. Feeds nunca buscados vêm primeiro (`NULLS FIRST`); depois, os buscados há mais tempo (`ASC`, do mais antigo para o mais recente). É fácil errar a direção: `DESC` traria os buscados agora há pouco, e os feeds antigos nunca seriam visitados. O `LIMIT $1` vira um parâmetro `int32` no Go, e é com ele que o scraper controla o tamanho do lote.
+
+`MarcarFeedBuscado` devolve o feed atualizado (`RETURNING *`), útil em testes e logs, e atualiza também `atualizado_em`. As colunas `criado_em` e `atualizado_em` existem para auditoria: quando algo parece errado, saber quando cada linha mudou pela última vez economiza horas.
+
+<Callout type="warning" title="NOW() numa coluna TIMESTAMP sem fuso">
+`NOW()` devolve um `timestamptz`. Gravado numa coluna `TIMESTAMP` (sem fuso), ele é convertido para o fuso da sessão do banco, que pode ser `America/Sao_Paulo` na sua máquina e `UTC` no servidor. Como o Go grava as outras datas com `time.Now().UTC()`, misturar as duas origens produz horários com três horas de diferença. `NOW() AT TIME ZONE 'UTC'` fixa o fuso. A alternativa mais robusta é usar `TIMESTAMPTZ` em todas as colunas de data, assunto do exercício 5.
+</Callout>
+
+```bash
+cd sql/schema && goose postgres "$DB_URL" up && cd ../..
+sqlc generate
+```
+
+## RSS é XML, e XML se decodifica como JSON
+
+Um feed RSS é um documento XML com um formato padronizado. Simplificado, ele tem esta cara:
+
+```xml
+<rss version="2.0">
+  <channel>
+    <title>Hacker News: Front Page</title>
+    <link>https://news.ycombinator.com/</link>
+    <description>Hacker News RSS</description>
+    <item>
+      <title>Show HN: um agregador em Go</title>
+      <link>https://exemplo.com/post</link>
+      <description>Texto curto do post</description>
+      <pubDate>Mon, 23 Nov 2026 14:05:00 +0000</pubDate>
+    </item>
+    <!-- mais itens -->
+  </channel>
+</rss>
+```
+
+O pacote `encoding/xml` funciona como o `encoding/json`: você descreve o formato com structs e tags, e `xml.Unmarshal` preenche os campos. Só precisa declarar o que vai usar; o resto do documento é ignorado.
+
+```go
+// rss.go
+package main
+
+import (
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+type RSSFeed struct {
+	Channel struct {
+		Title       string    `xml:"title"`
+		Link        string    `xml:"link"`
+		Description string    `xml:"description"`
+		Language    string    `xml:"language"`
+		Item        []RSSItem `xml:"item"`
+	} `xml:"channel"`
+}
+
+type RSSItem struct {
+	Title       string `xml:"title"`
+	Link        string `xml:"link"`
+	Description string `xml:"description"`
+	PubDate     string `xml:"pubDate"`
+}
+
+// clienteRSS é compartilhado: reaproveita conexões entre buscas.
+var clienteRSS = &http.Client{Timeout: 10 * time.Second}
+
+// tamanhoMaximoFeed protege a memória contra respostas gigantes.
+const tamanhoMaximoFeed = 10 << 20 // 10 MiB
+
+func urlParaFeed(urlFeed string) (RSSFeed, error) {
+	resp, err := clienteRSS.Get(urlFeed)
+	if err != nil {
+		return RSSFeed{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return RSSFeed{}, fmt.Errorf("status inesperado: %s", resp.Status)
+	}
+
+	dados, err := io.ReadAll(io.LimitReader(resp.Body, tamanhoMaximoFeed))
+	if err != nil {
+		return RSSFeed{}, fmt.Errorf("lendo o corpo: %w", err)
+	}
+
+	var feed RSSFeed
+	if err := xml.Unmarshal(dados, &feed); err != nil {
+		return RSSFeed{}, fmt.Errorf("XML inválido: %w", err)
+	}
+	return feed, nil
+}
+```
+
+Os campos ficam com os nomes do padrão RSS (`Title`, `PubDate`) porque espelham um formato externo; traduzi-los atrapalharia quem compara o código com a especificação. A tag `xml:"pubDate"` respeita maiúsculas: `pubdate` não casaria. Repare também que `urlParaFeed` devolve `RSSFeed` por valor, e não ponteiro: em caso de erro, a struct vazia `RSSFeed{}` basta, e quem chama não precisa se preocupar com `nil`.
+
+### Cada linha de urlParaFeed existe por um motivo
+
+- **Timeout no cliente.** O `http.Get` do pacote usa o `http.DefaultClient`, que não tem timeout nenhum. Um servidor que aceita a conexão e nunca responde prenderia a goroutine para sempre. Os 10 segundos valem para a requisição inteira, incluindo a leitura do corpo: um feed que demora mais que isso está quebrado ou é grande demais.
+- **Um cliente compartilhado.** `http.Client` é seguro para uso concorrente e guarda as conexões abertas no `Transport`. Criar um cliente por busca funciona, mas desperdiça conexões que poderiam ser reaproveitadas.
+- **`defer resp.Body.Close()`.** Sem fechar o corpo, a conexão não volta ao pool e, num job que roda para sempre, os descritores de arquivo acabam.
+- **Verificar o status.** Um 404 ou 500 não é erro para o `http.Client`: a requisição funcionou, a resposta é que não serve. Sem o `if`, você tentaria interpretar uma página de erro em HTML como RSS.
+- **`io.LimitReader`.** A URL vem do usuário. Sem limite, um "feed" de 5 GB seria lido inteiro para a memória.
+
+<Callout type="warning" title="A URL do feed é entrada do usuário">
+O scraper faz requisições para endereços que qualquer usuário cadastrou. Alguém pode cadastrar `http://localhost:5432` ou `http://169.254.169.254/` (o serviço de metadados das nuvens, que entrega credenciais) e usar o seu servidor para sondar a rede interna. Esse ataque se chama SSRF. Validar o esquema `http`/`https` no cadastro, como o capítulo anterior faz, não basta; o capítulo de segurança do Nível 2 bloqueia IPs privados e de loopback no momento da conexão.
+</Callout>
+
+## O ticker: um job periódico
+
+O `time.Ticker` entrega um valor no channel `ticker.C` a cada intervalo. O laço mais óbvio, `for range ticker.C`, espera o primeiro intervalo inteiro antes de fazer qualquer coisa; com um intervalo de um minuto, você inicia o servidor e fica um minuto olhando para o terminal. Este formato roda o corpo imediatamente e só então passa a esperar:
+
+```go
+for ; ; <-ticker.C {
+	// corpo
+}
+```
+
+É o `for` de três partes com a inicialização e a condição vazias, e com `<-ticker.C` na posição do pós-comando. O pós-comando roda depois de cada volta, então a primeira volta acontece na hora e as seguintes esperam o próximo tique. Um `continue` dentro do corpo também passa pelo pós-comando, ou seja, espera o próximo tique em vez de girar sem parar.
+
+Se uma volta demorar mais que o intervalo, o ticker não acumula tiques: o channel tem buffer de um e os excedentes são descartados. O scraper nunca dispara duas rodadas sobrepostas.
+
+## scraper.go: um lote por vez, vários feeds ao mesmo tempo
+
+```go
+// scraper.go
+package main
+
+import (
+	"context"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+func iniciarScraping(db *database.Queries, concorrencia int, intervalo time.Duration) {
+	log.Printf("scraper: %d feeds em paralelo, a cada %s", concorrencia, intervalo)
+
+	ticker := time.NewTicker(intervalo)
+	defer ticker.Stop()
+
+	for ; ; <-ticker.C {
+		feeds, err := db.ProximosFeedsParaBuscar(context.Background(), int32(concorrencia))
+		if err != nil {
+			log.Printf("scraper: erro ao escolher feeds: %v", err)
+			continue
+		}
+
+		var wg sync.WaitGroup
+		for _, feed := range feeds {
+			wg.Go(func() {
+				buscarFeed(db, feed)
+			})
+		}
+		wg.Wait()
+	}
+}
+
+func buscarFeed(db *database.Queries, feed database.Feed) {
+	ctx := context.Background()
+
+	if _, err := db.MarcarFeedBuscado(ctx, feed.ID); err != nil {
+		log.Printf("scraper: erro ao marcar %q: %v", feed.Nome, err)
+		return
+	}
+
+	rssFeed, err := urlParaFeed(feed.Url)
+	if err != nil {
+		log.Printf("scraper: erro ao baixar %q (%s): %v", feed.Nome, feed.Url, err)
+		return
+	}
+
+	for _, item := range rssFeed.Channel.Item {
+		log.Printf("scraper: post %q em %q", item.Title, feed.Nome)
+	}
+	log.Printf("scraper: feed %q coletado, %d posts", feed.Nome, len(rssFeed.Channel.Item))
+}
+```
+
+### Como o WaitGroup coordena o lote
+
+O `sync.WaitGroup` é um contador. A forma clássica, que você vai encontrar em quase todo código Go escrito antes de 2025, é esta:
+
+```go
+var wg sync.WaitGroup
+for _, feed := range feeds {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buscarFeed(db, feed)
+	}()
+}
+wg.Wait()
+```
+
+`Add(1)` incrementa antes de a goroutine nascer, `Done()` decrementa quando ela termina (o `defer` garante isso mesmo com `return` antecipado) e `Wait()` bloqueia até o contador voltar a zero. O `wg.Go(f)` do Go 1.25 faz exatamente essas três coisas numa chamada, e elimina os dois erros clássicos: esquecer o `Done` (o `Wait` trava para sempre) e chamar `Add` dentro da goroutine (o `Wait` pode passar antes de ela contar). Com Go 1.25 ou mais recente, prefira `wg.Go`.
+
+O `Wait` no fim de cada volta é uma decisão de projeto: o próximo lote só começa quando todos os feeds do atual terminaram. Isso limita a concorrência ao tamanho do lote (nunca há mais que `concorrencia` downloads ao mesmo tempo) e impede que o mesmo feed seja buscado por duas goroutines. O custo é que um feed lento segura o lote inteiro até o timeout de 10 segundos. O capítulo de padrões de concorrência do Nível 3 troca este desenho por um pool de workers com `errgroup.SetLimit`, em que cada vaga é liberada assim que um download termina.
+
+<Callout type="tip" title="A variável do laço já é de cada iteração">
+Antes do Go 1.22, `feed` era uma única variável reaproveitada a cada volta, e todas as goroutines criadas dentro do laço podiam enxergar o último feed. O remédio era copiar (`feed := feed`) ou passar como argumento. Desde o Go 1.22, com `go 1.22` ou superior no `go.mod`, cada iteração tem a própria variável, e a closure de `wg.Go` captura o feed certo. Se você encontrar `feed := feed` em código antigo, é esse o motivo.
+</Callout>
+
+### Por que marcar antes de baixar
+
+`buscarFeed` chama `MarcarFeedBuscado` antes de `urlParaFeed`. Parece invertido, mas protege a fila: se a marcação viesse depois e o download falhasse, um feed quebrado ficaria para sempre com a data mais antiga e seria escolhido em todas as voltas, ocupando vagas de feeds que funcionam. Marcando primeiro, o feed quebrado vai para o fim da fila como qualquer outro.
+
+### Erros num job que nunca termina
+
+Nenhuma das duas funções devolve erro: elas registram no log e seguem. Não há quem receber o erro de uma goroutine de fundo, e um banco fora do ar por alguns segundos não pode encerrar o scraper para sempre. Por isso o `continue` em vez de `return` em `iniciarScraping`. Logs bons são a única janela para o que acontece ali, então cada mensagem diz qual feed e qual erro.
+
+<Callout type="warning" title="Um panic numa goroutine derruba o processo inteiro">
+O servidor HTTP do Go recupera panics dentro de handlers, mas um panic numa goroutine que você criou encerra o programa todo, API incluída. Um `RSSFeed` inesperado, um índice fora da faixa ou um map nil dentro de `buscarFeed` bastam. Escreva o código do scraper para não entrar em pânico (verifique tamanhos, trate erros) e, se precisar de rede de segurança, faça um `defer` com `recover` dentro da função da goroutine, registrando o erro em log.
+</Callout>
+
+## Ligando o scraper ao main
+
+`iniciarScraping` nunca retorna, então precisa rodar na sua própria goroutine, iniciada antes do `ListenAndServe` (que também bloqueia para sempre). O banco é compartilhado entre a API e o scraper:
+
+```go
+// main.go (trecho)
+conn, err := sql.Open("pgx", dbURL)
+if err != nil {
+	log.Fatalf("abrindo o banco: %v", err)
+}
+db := database.New(conn)
+apiCfg := apiConfig{DB: db}
+
+go iniciarScraping(db, 10, time.Minute)
+
+// ... montagem do roteador ...
+
+log.Printf("servidor ouvindo na porta %s", porta)
+if err := srv.ListenAndServe(); err != nil {
+	log.Fatal(err)
+}
+```
+
+`*sql.DB` é um pool de conexões seguro para uso concorrente, e o `*database.Queries` gerado pelo sqlc só o embrulha. Dez goroutines do scraper e as requisições da API usam o mesmo pool sem nenhuma trava sua. Se o pool estiver pequeno para a carga, ajuste com `conn.SetMaxOpenConns`.
+
+Cadastre dois ou três feeds RSS reais e rode:
+
+```bash
+go build -o agregador && ./agregador
+# scraper: 10 feeds em paralelo, a cada 1m0s
+# scraper: post "Show HN: ..." em "Hacker News"
+# ...
+# scraper: feed "Hacker News" coletado, 30 posts
+# scraper: feed "Blog da Ana" coletado, 12 posts
+```
+
+A ordem das linhas muda a cada execução, porque os feeds são baixados ao mesmo tempo e terminam quando a rede quiser. Essa é a evidência visível de que a concorrência está funcionando.
+
+Rode também com o detector de corridas, ao menos uma vez:
+
+```bash
+go run -race .
+```
+
+O scraper atual não compartilha nada mutável entre goroutines (cada uma tem o seu feed, e o pool do banco é seguro), então o detector deve ficar quieto. Rode de novo sempre que acrescentar um contador ou um map compartilhado.
+
+## O que esta versão ainda não faz
+
+O scraper baixa e interpreta os posts, mas só os imprime: nada é salvo, e a cada minuto o mesmo trabalho se repete. Ele só entende RSS 2.0 (feeds Atom, como muitos blogs técnicos usam, voltam com zero itens), roda com `context.Background()` e não para de forma limpa quando o servidor encerra. Se você subir duas instâncias do `agregador`, as duas escolhem os mesmos feeds. O próximo capítulo cria a tabela `posts`, lida com descrições ausentes e datas em formatos variados, ignora duplicatas e entrega ao usuário os posts dos feeds que ele segue. O encerramento limpo pelo `context` fica para o Nível 2.
+
+## Na entrevista
+
+**Como você roda uma tarefa periódica em Go?** Com `time.NewTicker` numa goroutine, lendo `ticker.C` num laço e chamando `ticker.Stop()` ao sair. Para rodar já na primeira volta, use `for ; ; <-ticker.C`. Em produção, o laço também escuta um `ctx.Done()` para encerrar.
+
+**Para que serve o `sync.WaitGroup`?** Para esperar um grupo de goroutines terminar. O contador sobe antes de cada goroutine e desce quando ela acaba; `Wait` bloqueia até zero. Desde o Go 1.25, `wg.Go(f)` faz o `Add`, o `go` e o `Done` numa chamada.
+
+**Por que não usar `http.Get` direto num scraper?** Porque o cliente padrão não tem timeout, e um servidor que nunca responde prende a goroutine para sempre. Use um `http.Client` com `Timeout`, compartilhado, e limite o tamanho do corpo.
+
+**O que acontece se uma goroutine entrar em pânico?** O programa inteiro termina, a menos que um `recover` dentro daquela mesma goroutine capture o panic. O `recover` do handler HTTP não protege goroutines que você criou.
+
+**Como evitar que duas instâncias busquem o mesmo feed?** Rodando o scraper com uma réplica só, ou reservando as linhas no banco com `SELECT ... FOR UPDATE SKIP LOCKED` dentro de uma transação, ou com um lock distribuído. Cada opção troca simplicidade por escala.
+
+## Pratique
+
+1. Aplique a migração 005, cadastre três feeds e rode o servidor com intervalo de 15 segundos. Acompanhe `ultima_busca_em` no `psql` e confirme a ordem da fila.
+2. Cadastre um feed com uma URL que devolve 404 e outro que aponta para uma página HTML. Leia os logs e confirme que os outros feeds continuam sendo coletados.
+3. Troque `wg.Go` pela forma clássica com `Add` e `Done`, remova o `defer wg.Done()` de propósito e observe o que acontece com o scraper. Depois restaure.
+4. Faça `iniciarScraping` registrar quanto tempo cada lote levou, com `time.Since`, e compare concorrência 1 e concorrência 10 com os mesmos feeds.
+5. Hoje um feed buscado há dez segundos volta à fila se não houver outros. Acrescente a `ProximosFeedsParaBuscar` uma condição que só devolve feeds nunca buscados ou buscados há mais de um intervalo (recebido como parâmetro) e explique o efeito sobre a carga nos sites de origem.
+
+<Quiz question="Por que a query usa ORDER BY ultima_busca_em ASC NULLS FIRST?" options={["Para buscar primeiro os feeds mais populares","Para buscar primeiro os feeds nunca buscados e depois os buscados há mais tempo","Para buscar primeiro os feeds buscados mais recentemente","Porque o PostgreSQL não ordena colunas nulas sem NULLS FIRST"]} answer={1} explanation="NULL marca os feeds nunca visitados, que têm prioridade. ASC coloca as datas mais antigas antes, formando uma fila justa." />
+
+<Quiz question="O que o laço for ; ; <-ticker.C faz de diferente de for range ticker.C?" options={["Roda o corpo uma vez imediatamente e depois a cada tique","Não precisa de ticker.Stop","Roda duas vezes por tique","Ignora o intervalo do ticker"]} answer={0} explanation="A leitura do channel está no pós-comando, que só roda depois de cada volta. Com range, a primeira volta espera o primeiro tique." />
+
+<Quiz question="Qual o risco de esquecer wg.Done() numa goroutine contada pelo WaitGroup?" options={["O programa entra em pânico na hora","A goroutine roda duas vezes","wg.Wait() fica bloqueado para sempre e o scraper para de buscar","O detector de corridas aponta o erro na compilação"]} answer={2} explanation="O contador nunca volta a zero, então Wait não retorna. wg.Go, do Go 1.25, elimina esse erro ao chamar Done por você." />
+
+## Base no CodeForge
+
+- [Go: Concorrência com goroutines e channels](/learn/carreira-go/go-goroutines-channels): goroutines, channels e tickers no básico.
+- [Go: Mutexes e o pacote sync](/learn/carreira-go/go-mutex-pacote-sync): o `WaitGroup` e as outras ferramentas do pacote.
+- [Web crawler concorrente](/learn/concorrencia/web-crawler-concorrente): o mesmo problema visto como exercício clássico de concorrência.
+- [Thread pools](/learn/concorrencia/thread-pools): a alternativa ao lote fixo que o Nível 3 implementa.
+- [Operadores e NULL](/learn/sql/operadores-e-null): como o SQL trata `NULL` em comparações e ordenação.
+
+## Referências
+
+- [Pacote encoding/xml](https://pkg.go.dev/encoding/xml)
+- [Pacote sync: WaitGroup e WaitGroup.Go](https://pkg.go.dev/sync#WaitGroup)
+- [Pacote time: Ticker](https://pkg.go.dev/time#Ticker)
+- [Notas de versão do Go 1.22: variáveis de laço](https://go.dev/doc/go1.22#language)
+- [Especificação RSS 2.0](https://www.rssboard.org/rss-specification)

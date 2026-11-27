@@ -1,0 +1,425 @@
+---
+title: "Go: Interfaces, type assertions e type switches"
+kind: lesson
+---
+
+Um agregador real tira posts de vários lugares: uma lista em memória durante os testes, um arquivo exportado de outro sistema, um feed RSS baixado pela rede, talvez um cache. Se cada parte do programa precisar saber qual dessas origens está em uso, trocar uma por outra vira uma alteração espalhada por dezenas de arquivos. A saída é descrever o que se espera de uma origem (entregar posts) e escrever o resto do código contra essa descrição. Em Go, essa descrição é uma interface, e ela tem uma particularidade que muda a forma de projetar: nenhum tipo precisa declarar que a implementa.
+
+O `agregador` ganha a interface `Fonte`, com duas implementações: `FonteMemoria`, que guarda posts numa lista, e `FonteArquivo`, que lê posts de um arquivo JSON. Uma única função, `resumirFonte`, trabalha com as duas sem saber qual recebeu. O `Feed` passa a satisfazer `fmt.Stringer`, o que muda como ele aparece no `fmt.Println`, e você vai usar type assertions e type switches para descobrir, quando for mesmo necessário, qual tipo concreto está por trás de uma interface.
+
+**Você vai aprender:**
+
+- Definir uma interface como um conjunto de assinaturas de métodos
+- Entender a implementação implícita e verificar na compilação que um tipo satisfaz uma interface
+- Fazer um tipo satisfazer várias interfaces, inclusive `fmt.Stringer` da biblioteca padrão
+- Recuperar o tipo concreto com type assertion (na forma segura, com `ok`) e com type switch
+- Projetar interfaces pequenas, definidas por quem as consome, e saber por que interfaces não são classes
+
+## O que é uma interface
+
+Uma interface é uma lista de assinaturas de métodos. Ela não tem campos nem implementação, só diz o que um tipo precisa saber fazer:
+
+```go
+// fonte.go (trecho)
+// Fonte é qualquer origem capaz de entregar posts.
+type Fonte interface {
+	Posts() ([]Post, error)
+}
+```
+
+Qualquer tipo que tenha um método `Posts` sem parâmetros, devolvendo `([]Post, error)`, **é** uma `Fonte`. Uma função que recebe uma `Fonte` aceita qualquer um desses tipos, e dentro dela só é possível chamar o que a interface garante:
+
+```go
+// exemplo
+func contarPosts(f Fonte) int {
+	posts, err := f.Posts()
+	if err != nil {
+		return 0
+	}
+	return len(posts)
+}
+```
+
+`[]Post` é um slice, uma lista de posts de tamanho variável; `len` devolve quantos itens ela tem e `posts[0]` acessa o primeiro. O capítulo de slices explica como eles funcionam por dentro.
+
+## Implementação implícita
+
+Em Java ou C#, uma classe declara `implements Fonte`. Em Go não existe essa palavra-chave: basta ter os métodos.
+
+```go
+// fonte.go (trecho)
+// FonteMemoria guarda os posts de um feed numa lista em memória.
+type FonteMemoria struct {
+	Feed  Feed
+	Itens []Post
+}
+
+func (m FonteMemoria) Posts() ([]Post, error) {
+	return m.Itens, nil
+}
+```
+
+`FonteMemoria` tem `Posts() ([]Post, error)`, então satisfaz `Fonte`. Nada no tipo menciona a interface. Isso desacopla as duas definições: o tipo pode estar num pacote que nunca ouviu falar da interface, e a interface pode ser criada depois, por quem precisa dela, para descrever tipos que já existem. A biblioteca padrão vive disso: `io.Reader` é satisfeito por arquivos, conexões de rede, buffers em memória e corpos de resposta HTTP, escritos por pessoas diferentes em épocas diferentes.
+
+O custo da implicitude é que um erro de digitação no nome do método ou uma diferença no tipo de retorno fazem o tipo simplesmente não satisfazer a interface, e o erro aparece longe, onde ele é usado. Para pegar isso no próprio arquivo, use uma verificação em tempo de compilação:
+
+```go
+// fonte.go (trecho)
+var (
+	_ Fonte = FonteMemoria{}
+	_ Fonte = FonteArquivo{}
+)
+```
+
+A linha atribui um valor do tipo a uma variável da interface e descarta o resultado com `_`. Não gera código em tempo de execução; se o tipo deixar de satisfazer `Fonte`, o build quebra ali, com uma mensagem que diz qual método falta.
+
+## Uma segunda fonte: arquivo JSON
+
+A segunda implementação lê um arquivo com uma lista de posts em JSON:
+
+```go
+// fonte.go (trecho)
+// FonteArquivo lê os posts de um arquivo JSON.
+type FonteArquivo struct {
+	Caminho string
+}
+
+func (a FonteArquivo) Posts() ([]Post, error) {
+	dados, err := os.ReadFile(a.Caminho)
+	if err != nil {
+		return nil, err
+	}
+	var posts []Post
+	if err := json.Unmarshal(dados, &posts); err != nil {
+		return nil, err
+	}
+	return posts, nil
+}
+```
+
+`os.ReadFile` devolve o conteúdo inteiro do arquivo como `[]byte` e um erro. `json.Unmarshal` decodifica esses bytes e preenche `posts`; o `&` passa o endereço da variável para que a função consiga alterá-la, assunto do capítulo de ponteiros. As chaves do JSON são associadas aos campos exportados da struct sem diferenciar maiúsculas e minúsculas, então `"titulo"` preenche `Titulo`. No Nível 1, tags como `json:"publicado_em"` vão controlar esses nomes com precisão.
+
+Crie o arquivo `posts.json` na raiz do módulo:
+
+```json
+[
+  {
+    "titulo": "Erros são valores",
+    "url": "https://outro.exemplo.com/erros",
+    "descricao": "Por que Go devolve erros em vez de lançar exceções",
+    "publicadoEm": "2026-11-20T09:00:00Z",
+    "feedURL": "https://outro.exemplo.com/feed.xml"
+  },
+  {
+    "titulo": "Concorrência não é paralelismo",
+    "url": "https://outro.exemplo.com/concorrencia",
+    "descricao": "A diferença que muda como você projeta programas",
+    "publicadoEm": "2026-11-18T14:30:00Z",
+    "feedURL": "https://outro.exemplo.com/feed.xml"
+  }
+]
+```
+
+O `time.Time` entende datas no formato RFC 3339 (`2026-11-20T09:00:00Z`), o padrão para datas em JSON.
+
+## Usando a interface
+
+`resumirFonte` recebe qualquer `Fonte` e não sabe se os posts vêm da memória ou do disco:
+
+```go
+// fonte.go (trecho)
+// resumirFonte mostra quantos posts a fonte tem e o título do primeiro.
+func resumirFonte(f Fonte) string {
+	if f == nil {
+		return "nenhuma fonte"
+	}
+	posts, err := f.Posts()
+	if err != nil {
+		return descreverFonte(f) + ": erro: " + err.Error()
+	}
+	if len(posts) == 0 {
+		return descreverFonte(f) + ": nenhum post"
+	}
+	return fmt.Sprintf("%s: %d posts, o primeiro é %q", descreverFonte(f), len(posts), posts[0].Titulo)
+}
+```
+
+A guard clause com `f == nil` não é enfeite. Um valor de interface que não guarda nada é `nil`, e chamar um método nele causa `panic: runtime error: invalid memory address or nil pointer dereference`. Funções que recebem interfaces de fora devem decidir o que fazer com `nil`.
+
+## Um tipo, várias interfaces
+
+Como a satisfação é implícita, um tipo satisfaz todas as interfaces cujos métodos ele tem, ao mesmo tempo. Duas que você vai encontrar sempre:
+
+```go
+// da biblioteca padrão
+type Stringer interface { // pacote fmt
+	String() string
+}
+
+type error interface { // embutida na linguagem
+	Error() string
+}
+```
+
+Quando um valor passado ao `fmt.Println` ou ao verbo `%v` satisfaz `fmt.Stringer`, o `fmt` usa o método `String` para imprimi-lo. Acrescente ao `Feed`:
+
+```go
+// feed.go (acrescente)
+// String faz o Feed satisfazer fmt.Stringer: Println e %v passam a usar este texto.
+func (f Feed) String() string {
+	return f.Resumo()
+}
+```
+
+Agora `fmt.Println(blog)` imprime o resumo em vez de `{Blog Exemplo https://... 230}`. E você pode criar suas próprias interfaces para tipos que já existem. `Feed` e `Post` têm, os dois, `Resumo() string` desde o capítulo de structs:
+
+```go
+// main.go (trecho)
+// Resumidor é qualquer coisa que sabe se resumir numa linha.
+type Resumidor interface {
+	Resumo() string
+}
+
+func imprimirResumo(r Resumidor) {
+	fmt.Println("-", r.Resumo())
+}
+```
+
+`imprimirResumo(blog)` e `imprimirResumo(post)` funcionam sem mudar uma linha em `Feed` ou `Post`. Por convenção, interfaces de um método só levam o nome do método com o sufixo de agente: `Reader`, `Writer`, `Stringer`, `Resumidor`.
+
+<Callout type="warning" title="Métodos promovidos também satisfazem interfaces">
+A `Recomendacao` do capítulo anterior embute `Feed`, e o método `String` de `Feed` é promovido. Resultado: `Recomendacao` agora satisfaz `fmt.Stringer`, e `fmt.Println(rec)` imprime só o resumo do feed, escondendo o usuário e a data. Ninguém mexeu na `Recomendacao`; ela mudou de comportamento porque o tipo embutido ganhou um método. Ao embutir, lembre que você leva junto todo o conjunto de métodos, inclusive os que forem adicionados no futuro. Se isso não for desejado, defina um `String` próprio na struct externa ou troque o embutido por um campo com nome.
+</Callout>
+
+Interfaces também podem embutir outras interfaces, somando os métodos. É assim que a biblioteca padrão define `io.ReadWriter` a partir de `io.Reader` e `io.Writer`:
+
+```go
+// exemplo
+type FonteNomeada interface {
+	Fonte
+	Nome() string
+}
+```
+
+## A interface vazia: any
+
+Uma interface sem métodos, `interface{}`, é satisfeita por todos os tipos. Desde o Go 1.18 ela tem um apelido mais legível, `any`. É o tipo dos argumentos de `fmt.Println`, e por isso ele aceita qualquer coisa. O preço: com um `any` na mão, não há método nenhum para chamar, e para fazer algo útil é preciso descobrir o tipo concreto. Use `any` quando o código de fato não se importa com o tipo (imprimir, serializar); quando se importa, uma interface com métodos ou generics (no Nível 1) expressam melhor a intenção.
+
+## Type assertion
+
+Às vezes você precisa voltar do valor de interface para o tipo concreto. A **type assertion** faz isso:
+
+```go
+// exemplo
+var f Fonte = FonteMemoria{Feed: blog}
+
+m, ok := f.(FonteMemoria)
+if ok {
+	fmt.Println("posts em memória do feed", m.Feed.Nome)
+}
+
+a, ok := f.(FonteArquivo) // ok == false, a é o valor zero de FonteArquivo
+fmt.Println(ok, a.Caminho == "")  // false true
+```
+
+Com dois valores do lado esquerdo, a asserção nunca falha: `ok` diz se o tipo concreto era o pedido. Com um valor só, `m := f.(FonteMemoria)`, a asserção causa `panic` se o tipo for outro. Use a forma de um valor só quando um tipo diferente for um bug de programação; em todo o resto, a forma com `ok`.
+
+A asserção também funciona com interfaces: `s, ok := f.(fmt.Stringer)` pergunta se o valor concreto dentro de `f` tem, além de `Posts`, um método `String`.
+
+## Type switch
+
+Quando há vários tipos possíveis, uma sequência de asserções fica repetitiva. O **type switch** testa todos de uma vez:
+
+```go
+// fonte.go (trecho)
+// descreverFonte diz de onde vêm os posts de uma fonte.
+func descreverFonte(f Fonte) string {
+	switch v := f.(type) {
+	case nil:
+		return "nenhuma fonte"
+	case FonteMemoria:
+		return "memória (" + v.Feed.Nome + ")"
+	case FonteArquivo:
+		return "arquivo " + v.Caminho
+	default:
+		return fmt.Sprintf("fonte desconhecida (%T)", v)
+	}
+}
+```
+
+A sintaxe `f.(type)` só vale dentro de um `switch`. Em cada `case`, `v` já tem o tipo daquele caso: dentro de `case FonteArquivo`, `v.Caminho` compila. No `default` e no `case nil`, `v` continua com o tipo da interface. O `default` cobre implementações que você não conhece, inclusive as que alguém vai criar no futuro, e por isso nunca deve presumir um tipo específico.
+
+<Callout type="tip" title="Se você faz type switch o tempo todo, falta um método">
+Um type switch para descrever uma fonte é aceitável num ponto isolado, como uma mensagem de log. Mas se o mesmo `switch` sobre os tipos de `Fonte` aparece em vários lugares, cada implementação nova obriga a lembrar de todos eles. Nesse caso, o comportamento deveria ser um método da interface (como `Descricao() string`), e cada tipo responderia por si. Asserções e switches são para exceções, não para o fluxo principal.
+</Callout>
+
+## Como projetar boas interfaces
+
+**Pequenas.** As interfaces mais úteis têm um ou dois métodos. `io.Reader` tem um só, e por isso quase tudo o satisfaz. Cada método a mais é uma exigência a mais para quem implementa e um motivo a mais para um tipo ficar de fora. Interfaces grandes existem (uma descrição completa de arquivo tem cinco ou seis métodos), mas devem conter o mínimo para representar a ideia.
+
+**Sem conhecer quem as implementa.** Um método `EhArquivo() bool` na `Fonte` é um erro: a interface passa a conhecer as implementações, e cada tipo novo pede mais um booleano (`EhMemoria`, `EhRSS`...). Se for realmente preciso saber o tipo, existe o type switch.
+
+**Definidas por quem consome.** Em Go, a interface costuma morar no pacote que a **usa**, não no que implementa. O código que gera relatórios declara a `Fonte` de que precisa; os tipos concretos só precisam ter o método. O ditado é: aceite interfaces, devolva structs. No Nível 2, quando o `agregador` for dividido em camadas, essa regra decide onde cada interface fica.
+
+**Com nomes nos parâmetros, quando ajudam.** Os nomes não são obrigatórios, mas documentam:
+
+```go
+// exemplo
+type Buscador interface {
+	Buscar(string, int) ([]Post, error)                         // o que é o int?
+	BuscarRecentes(urlFeed string, limite int) (posts []Post, err error) // claro
+}
+```
+
+**Não são classes.** Uma interface não tem construtor, não tem dados, não forma hierarquia e, principalmente, não fornece implementação: cada tipo escreve os próprios métodos. Interfaces não deixam o código mais enxuto por reaproveitar comportamento; elas permitem usar tipos diferentes no mesmo lugar. Para escrever uma lógica uma vez e aplicá-la a vários tipos, a ferramenta são os generics, que, curiosamente, usam interfaces para descrever o que cada tipo precisa ter.
+
+## O agregador com fontes
+
+O arquivo `fonte.go` reúne a interface, as duas implementações e as funções que trabalham com elas. O começo do arquivo:
+
+```go
+// fonte.go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+// Fonte é qualquer origem capaz de entregar posts.
+type Fonte interface {
+	Posts() ([]Post, error)
+}
+```
+
+Em seguida, no mesmo arquivo e nesta ordem, vêm os trechos mostrados nas seções anteriores: `FonteMemoria` e seu método, `FonteArquivo` e seu método, o bloco `var` com as verificações de compilação, `descreverFonte` e `resumirFonte`. Os imports cobrem todos eles: `os` e `encoding/json` para a leitura do arquivo, `fmt` para as mensagens.
+
+Os posts de exemplo, para testar sem rede e sem arquivo, ficam em `exemplo.go`:
+
+```go
+// exemplo.go
+package main
+
+import "time"
+
+// postsDeExemplo devolve posts fixos para testar o agregador sem rede.
+func postsDeExemplo() []Post {
+	agora := time.Now()
+	return []Post{
+		{Titulo: "Go 1.25 chegou", URL: "https://blog.exemplo.com.br/go-1-25", FeedURL: "https://blog.exemplo.com.br/rss.xml", PublicadoEm: agora.Add(-2 * time.Hour)},
+		{Titulo: "Interfaces pequenas", URL: "https://blog.exemplo.com.br/interfaces", FeedURL: "https://blog.exemplo.com.br/rss.xml", PublicadoEm: agora.Add(-26 * time.Hour)},
+	}
+}
+```
+
+Dentro de um literal de slice, o tipo de cada elemento pode ser omitido: `{Titulo: ...}` em vez de `Post{Titulo: ...}`. O `main.go`, com a interface `Resumidor`:
+
+```go
+// main.go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+const (
+	versao        = "0.5.0"
+	limitePopular = 100
+)
+
+// Resumidor é qualquer coisa que sabe se resumir numa linha.
+type Resumidor interface {
+	Resumo() string
+}
+
+func imprimirResumo(r Resumidor) {
+	fmt.Println("-", r.Resumo())
+}
+
+func main() {
+	fmt.Printf("agregador %s\n\n", versao)
+
+	blog, err := novoFeed("Blog Exemplo", "https://blog.exemplo.com.br/rss.xml")
+	if err != nil {
+		fmt.Println("erro:", err)
+		return
+	}
+	blog.Seguidores = 230
+	fmt.Println(blog) // usa Feed.String
+
+	memoria := FonteMemoria{Feed: blog, Itens: postsDeExemplo()}
+	arquivo := FonteArquivo{Caminho: "posts.json"}
+	ausente := FonteArquivo{Caminho: "nao-existe.json"}
+
+	fmt.Println(resumirFonte(memoria))
+	fmt.Println(resumirFonte(arquivo))
+	fmt.Println(resumirFonte(ausente))
+	fmt.Println(resumirFonte(nil))
+
+	imprimirResumo(blog)
+	imprimirResumo(Post{Titulo: "Interfaces pequenas", PublicadoEm: time.Date(2026, time.November, 3, 0, 0, 0, 0, time.UTC)})
+}
+```
+
+```bash
+go run .
+# agregador 0.5.0
+#
+# Blog Exemplo <https://blog.exemplo.com.br/rss.xml>, 230 seguidores (popular)
+# memória (Blog Exemplo): 2 posts, o primeiro é "Go 1.25 chegou"
+# arquivo posts.json: 2 posts, o primeiro é "Erros são valores"
+# arquivo nao-existe.json: erro: open nao-existe.json: no such file or directory
+# nenhuma fonte
+# - Blog Exemplo <https://blog.exemplo.com.br/rss.xml>, 230 seguidores (popular)
+# - Interfaces pequenas (03/11/2026)
+```
+
+No Windows, a mensagem do arquivo ausente vem no idioma e no formato do sistema. Os demais arquivos (`feed.go`, `post.go`, `usuario.go`, `validacao.go`) seguem como no capítulo anterior, com o `String` acrescentado ao `Feed`.
+
+## O que esta versão ainda não faz
+
+Os erros do `agregador` são todos textos: "o nome do feed é obrigatório", "esquema não suportado", "no such file or directory". Quem chama só consegue imprimi-los, não consegue perguntar qual URL foi recusada nem distinguir um feed inválido de um arquivo ausente para reagir de forma diferente. E `resumirFonte` transforma o erro em texto, de modo que o `main` nem sabe que algo falhou. O próximo capítulo trata erros como o que eles são em Go: valores de uma interface, com tipos próprios como `ErroFeedInvalido` que carregam dados estruturados.
+
+## Na entrevista
+
+**Como um tipo implementa uma interface em Go?** Tendo todos os métodos da interface com as assinaturas exatas. Não existe declaração explícita como `implements`; a satisfação é verificada pelo compilador onde o valor é usado como a interface.
+
+**Por que a implementação implícita é útil?** Ela desacopla quem define a interface de quem implementa. Um pacote consumidor pode declarar a interface mínima de que precisa e aceitar tipos de outros pacotes que nunca souberam dela, o que facilita testes com implementações falsas e evita dependências entre pacotes.
+
+**Qual a diferença entre `v := i.(T)` e `v, ok := i.(T)`?** A primeira causa `panic` se o tipo concreto não for `T`. A segunda nunca falha: `ok` indica o resultado e, se for falso, `v` recebe o valor zero de `T`.
+
+**O que é `any`?** Um apelido para `interface{}`, a interface sem métodos, satisfeita por todos os tipos. Serve para valores de qualquer tipo, mas não permite chamar nenhum método sem uma asserção antes.
+
+**Por que interfaces devem ser pequenas?** Porque cada método é uma exigência para quem implementa. Interfaces de um ou dois métodos são satisfeitas por muitos tipos, fáceis de simular em testes e fáceis de compor. A biblioteca padrão segue isso com `io.Reader`, `io.Writer`, `fmt.Stringer` e `error`.
+
+## Pratique
+
+1. Crie `FonteVazia`, uma struct sem campos cujo `Posts` devolve uma lista vazia e nenhum erro. Acrescente a verificação de compilação e um `case` no `descreverFonte`. O que acontece se você esquecer o `case`?
+2. Remova o método `Posts` de `FonteArquivo` e leia a mensagem de erro da linha `var _ Fonte = FonteArquivo{}`. Depois mude o retorno para `([]Post)` sem o erro e compare a mensagem.
+3. Escreva `primeiroPost(f Fonte) (Post, bool)` que devolve o primeiro post e `true`, ou o valor zero e `false` quando a fonte falha ou está vazia.
+4. Faça o `Usuario` satisfazer `fmt.Stringer` mostrando o nome e a chave mascarada. Imprima uma `Recomendacao` antes e depois e explique por que a saída muda (pense nos dois `String` promovidos).
+5. Escreva `contarStringers(a, b, c any) int`, que conta quantos dos três argumentos satisfazem `fmt.Stringer` usando type assertion com `ok`. Teste com um `Feed`, um `Post` e um número.
+
+<Quiz question="Como um tipo passa a satisfazer uma interface em Go?" options={["Declarando implements com o nome da interface","Tendo todos os métodos da interface com as mesmas assinaturas","Embutindo a interface na struct","Registrando o tipo na interface com uma função init"]} answer={1} explanation="A satisfação é implícita: basta o tipo ter os métodos exigidos. Não existe palavra-chave implements em Go." />
+
+<Quiz question="O que acontece em m := f.(FonteMemoria) quando f guarda uma FonteArquivo?" options={["Panic em tempo de execução","m recebe o valor zero de FonteMemoria","Erro de compilação","m recebe nil"]} answer={0} explanation="A forma com um valor só causa panic quando o tipo concreto é outro. A forma m, ok := f.(FonteMemoria) não falha e indica o resultado em ok." />
+
+<Quiz question="Qual destas é uma boa interface em Go?" options={["Uma interface Fonte com Posts, EhArquivo, EhMemoria e EhRSS","Uma interface com todos os métodos públicos de um tipo concreto","Uma interface Fonte com o único método Posts, declarada no pacote que a usa","Uma interface que define campos compartilhados entre as implementações"]} answer={2} explanation="Interfaces devem ser pequenas, não devem conhecer as implementações e costumam ser declaradas por quem as consome. Interfaces não têm campos." />
+
+## Base no CodeForge
+
+- [Interfaces em Go](/learn/go/interfaces): conjuntos de métodos, valores de interface e asserções.
+- [Princípio da segregação de interfaces](/learn/lld/isp): por que interfaces pequenas, do ponto de vista de projeto.
+- [Interfaces em projeto orientado a objetos](/learn/lld/interfaces): o mesmo conceito em outras linguagens, para comparar.
+- [Go: Erros como valores](/learn/carreira-go/go-erros-como-valores): o próximo passo do `agregador`, em que `error` é só mais uma interface.
+- [Go: Generics e restrições de tipo](/learn/carreira-go/go-generics): onde interfaces viram restrições de tipo.
+
+## Referências
+
+- [A Tour of Go: Interfaces](https://go.dev/tour/methods/9)
+- [Effective Go: Interfaces](https://go.dev/doc/effective_go#interfaces)
+- [Especificação da linguagem: type switches](https://go.dev/ref/spec#Type_switches)
+- [Pacote fmt: Stringer](https://pkg.go.dev/fmt#Stringer)
+- [Pacote encoding/json](https://pkg.go.dev/encoding/json)

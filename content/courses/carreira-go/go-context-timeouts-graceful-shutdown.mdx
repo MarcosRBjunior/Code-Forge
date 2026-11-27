@@ -1,0 +1,450 @@
+---
+title: "Go: context, timeouts, cancelamento e graceful shutdown"
+kind: lesson
+---
+
+Um servidor que funciona no seu computador ainda não está pronto para produção. Na vida real, o cliente fecha a aba no meio de uma consulta lenta, um feed RSS demora dois minutos para responder, alguém abre mil conexões e não manda nada, e o orquestrador de containers envia `SIGTERM` para trocar a versão do programa. Sem um mecanismo para dizer "pare, ninguém mais quer esse resultado", cada um desses casos vira goroutine presa, conexão de banco ocupada e requisição cortada pela metade.
+
+Em Go, esse mecanismo é o pacote `context`. Aqui o `agregador` passa a propagar o contexto da requisição até o banco, ganha um `http.Server` com timeouts explícitos, aprende a desligar com elegância quando recebe um sinal do sistema operacional e transforma o scraper num processo que para limpo, sem abandonar requisições HTTP no caminho.
+
+**Você vai aprender:**
+
+- O que é um `context.Context`, como a árvore de contextos propaga cancelamento e prazos
+- Usar `r.Context()` e `context.WithTimeout` para limitar o trabalho de cada requisição
+- Configurar os timeouts do `http.Server` e entender o que cada um protege
+- Desligar o servidor com `signal.NotifyContext` e `Shutdown` sem cortar requisições em andamento
+- Fazer o scraper parar pelo contexto e usar `http.NewRequestWithContext` nas chamadas de saída
+
+## O que é um context
+
+Um `context.Context` é um valor que viaja de função em função carregando três coisas: um sinal de cancelamento, um prazo opcional e, raramente, valores do escopo da requisição. A interface é pequena:
+
+```go
+// pacote context (biblioteca padrão), resumido
+type Context interface {
+	Deadline() (deadline time.Time, ok bool)
+	Done() <-chan struct{}
+	Err() error
+	Value(key any) any
+}
+```
+
+`Done()` devolve um channel que é fechado quando o trabalho deve parar. Fechar um channel acorda todos que estão esperando nele, então uma única chamada de cancelamento alcança qualquer número de goroutines. `Err()` diz o motivo: `context.Canceled` (alguém chamou `cancel`) ou `context.DeadlineExceeded` (o prazo venceu).
+
+Contextos formam uma árvore. Você parte de uma raiz (`context.Background()`) e deriva filhos:
+
+```go
+// exemplo isolado
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+
+filho, cancelFilho := context.WithCancel(ctx)
+defer cancelFilho()
+
+// Cancelar ctx (ou o prazo de 2s vencer) cancela filho também.
+// Cancelar filho NÃO afeta ctx: o cancelamento só desce na árvore.
+```
+
+Três convenções aparecem em todo código Go sério e valem para o `agregador` daqui em diante:
+
+- `ctx context.Context` é o **primeiro parâmetro** de qualquer função que faz entrada e saída (banco, rede, disco) ou que pode demorar.
+- Contexto não se guarda em campo de struct: ele pertence a uma operação, não a um objeto que vive mais que ela.
+- Toda função `With...` devolve um `cancel`, e ele é sempre chamado, normalmente com `defer`. Ele libera o timer e remove o filho da árvore do pai.
+
+<Callout type="warning" title="Esquecer o cancel vaza recursos">
+`ctx, _ := context.WithTimeout(...)` compila, mas o timer e o registro no pai ficam vivos até o prazo vencer. Num handler chamado mil vezes por segundo com prazo de 30 segundos, são 30 mil timers pendurados. O `go vet` acusa esse erro com a verificação `lostcancel`: rode `go vet ./...` antes de cada commit.
+</Callout>
+
+## O contexto da requisição
+
+O servidor HTTP cria um contexto para cada requisição e o expõe em `r.Context()`. Ele é cancelado quando o cliente fecha a conexão, quando o handler termina ou quando o servidor é desligado. Os métodos gerados pelo `sqlc` já recebem `ctx` como primeiro argumento, e desde o Nível 1 os handlers passam `r.Context()`. Agora vale entender por que isso importa: com o driver `pgx`, um contexto cancelado interrompe a espera pela query e libera a conexão do pool, em vez de deixar o banco trabalhando para um cliente que já foi embora.
+
+Um contexto que só termina quando o cliente desiste não limita nada: um cliente paciente segura a conexão do banco por minutos. Por isso as rotas mais caras recebem um prazo próprio, derivado do contexto da requisição:
+
+```go
+// handler_post.go
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+const tempoMaximoConsulta = 3 * time.Second
+
+func (apiCfg *apiConfig) handlerPostsDoUsuario(w http.ResponseWriter, r *http.Request, usuario database.Usuario) {
+	limite := 20
+	if texto := r.URL.Query().Get("limite"); texto != "" {
+		n, err := strconv.Atoi(texto)
+		if err != nil || n < 1 {
+			responderErro(w, http.StatusBadRequest, "limite deve ser um inteiro positivo")
+			return
+		}
+		limite = min(n, 100)
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), tempoMaximoConsulta)
+	defer cancel()
+
+	posts, err := apiCfg.DB.PostsDoUsuario(ctx, database.PostsDoUsuarioParams{
+		UsuarioID: usuario.ID,
+		Limit:     int32(limite),
+	})
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		responderErro(w, http.StatusGatewayTimeout, "a consulta demorou demais")
+		return
+	case errors.Is(err, context.Canceled):
+		// O cliente desistiu: ninguém vai ler a resposta.
+		return
+	case err != nil:
+		responderErro(w, http.StatusInternalServerError, "não foi possível buscar os posts")
+		return
+	}
+
+	responderJSON(w, http.StatusOK, converterPosts(posts))
+}
+```
+
+Repare que o prazo é derivado de `r.Context()`, e não de `context.Background()`. Assim valem os dois limites ao mesmo tempo: o que vencer primeiro (cliente desistiu ou 3 segundos) cancela a consulta. Como o filho nunca vive mais que o pai, você pode encurtar prazos em qualquer camada, mas nunca estendê-los.
+
+<Callout type="warning" title="context.Background() dentro de handler desliga o cancelamento">
+Trocar `r.Context()` por `context.Background()` "para não dar erro de contexto cancelado" faz a query continuar rodando depois que o cliente foi embora e impede o desligamento gracioso de interromper o trabalho. Se você precisa de uma tarefa que sobreviva à resposta (gravar uma auditoria, por exemplo), use `context.WithoutCancel(r.Context())`, que mantém os valores e remove o cancelamento de forma explícita, e coloque nela um prazo próprio.
+</Callout>
+
+## Timeouts do http.Server
+
+O `http.ListenAndServe(":8080", r)` do Nível 1 usa um `http.Server` com todos os timeouts zerados, ou seja, infinitos. Um cliente pode abrir uma conexão e mandar um byte de cabeçalho a cada minuto (o ataque conhecido como slowloris), e o servidor espera para sempre, ocupando memória e um descritor de arquivo. A solução é criar o `http.Server` de forma explícita:
+
+| Campo | O que limita | Valor no `agregador` |
+|---|---|---|
+| `ReadHeaderTimeout` | Tempo para ler os cabeçalhos da requisição | 5 s |
+| `ReadTimeout` | Tempo para ler a requisição inteira, corpo incluso | 10 s |
+| `WriteTimeout` | Tempo do fim da leitura dos cabeçalhos até o fim da escrita da resposta | 15 s |
+| `IdleTimeout` | Quanto uma conexão keep-alive fica aberta esperando a próxima requisição | 60 s |
+
+O `WriteTimeout` precisa ser maior que o prazo mais longo dos handlers, senão o handler termina o trabalho e descobre que a conexão já foi fechada. Ele também **não interrompe o handler**: só faz a escrita falhar. Quem interrompe o trabalho é o contexto, por isso os dois andam juntos. Para uma rota específica que precisa de mais tempo (um download grande, por exemplo), `http.NewResponseController(w).SetWriteDeadline(...)` ajusta o prazo só daquela resposta.
+
+## Desligando com elegância
+
+Quando o Kubernetes, o Docker ou você no terminal (Ctrl+C) quer parar o processo, o sistema envia um sinal: `SIGTERM` ou `SIGINT`. O comportamento padrão de Go é morrer na hora, o que corta requisições pela metade e deixa o scraper com feeds marcados como buscados sem posts salvos. O desligamento gracioso (graceful shutdown) faz o contrário: para de aceitar conexões novas, espera as requisições em andamento terminarem dentro de um prazo e só então sai.
+
+`signal.NotifyContext` transforma o sinal em cancelamento de contexto, e `http.Server.Shutdown` faz a espera. O `main.go` fica assim:
+
+```go
+// main.go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/joho/godotenv"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+type apiConfig struct {
+	DB database.Querier
+}
+
+func main() {
+	if err := executar(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func executar() error {
+	if err := godotenv.Load(); err != nil {
+		log.Println("aviso: arquivo .env não carregado:", err)
+	}
+	porta := os.Getenv("PORT")
+	dbURL := os.Getenv("DB_URL")
+	if porta == "" || dbURL == "" {
+		return errors.New("PORT e DB_URL são obrigatórias")
+	}
+
+	db, err := sql.Open("pgx", dbURL)
+	if err != nil {
+		return fmt.Errorf("abrindo o banco: %w", err)
+	}
+	defer db.Close()
+
+	// ctx é cancelado no primeiro SIGINT (Ctrl+C) ou SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	apiCfg := &apiConfig{DB: database.New(db)}
+	srv := &http.Server{
+		Addr:              ":" + porta,
+		Handler:           apiCfg.rotas(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		iniciarScraping(ctx, apiCfg.DB, 10, time.Minute)
+	})
+
+	erroServidor := make(chan error, 1)
+	go func() {
+		log.Printf("servidor ouvindo na porta %s", porta)
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			erroServidor <- err
+		}
+	}()
+
+	select {
+	case err := <-erroServidor:
+		stop()    // cancela ctx para o scraper parar também
+		wg.Wait() // espera o scraper sair
+		return fmt.Errorf("servidor HTTP: %w", err)
+	case <-ctx.Done():
+	}
+
+	stop() // um segundo Ctrl+C volta a matar o processo na hora
+	log.Println("sinal recebido, encerrando")
+
+	ctxDesligar, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	errShutdown := srv.Shutdown(ctxDesligar)
+	if errShutdown != nil {
+		// O prazo venceu com requisições ainda abertas: corta o resto.
+		errShutdown = errors.Join(errShutdown, srv.Close())
+	}
+
+	wg.Wait()
+	log.Println("encerrado")
+	return errShutdown
+}
+```
+
+As rotas saíram do `main` para um método `rotas()`, no mesmo arquivo `main.go` ou num `rotas.go`, com o mesmo conteúdo do Nível 1 (CORS, `v1Router` montado em `/v1` e as rotas autenticadas). Mover a montagem para uma função deixa o `executar` legível e permite que os testes chamem `apiCfg.rotas()` com um `httptest.Server`.
+
+O roteiro do desligamento, passo a passo:
+
+1. `ListenAndServe` bloqueia, por isso roda numa goroutine; o `main` espera no `select` o primeiro entre "o servidor falhou" (porta ocupada, por exemplo) e "chegou um sinal".
+2. `Shutdown` fecha os listeners na hora (conexões novas são recusadas), fecha as conexões ociosas e espera as ativas terminarem. A partir desse momento, `ListenAndServe` devolve `http.ErrServerClosed`, que não é erro de verdade e por isso é filtrado.
+3. O contexto passado ao `Shutdown` é o prazo da espera. Note que ele nasce de `context.Background()`: o `ctx` dos sinais já está cancelado e não serviria como prazo.
+4. Se o prazo vencer, `Shutdown` devolve `context.DeadlineExceeded` e `Close` derruba o que restou.
+5. `wg.Wait()` garante que o scraper terminou antes de `db.Close()` rodar pelo `defer`.
+
+<Callout type="tip" title="O prazo do Shutdown precisa caber no do orquestrador">
+O Docker espera 10 segundos entre o `SIGTERM` e o `SIGKILL`; o Kubernetes, 30 segundos (`terminationGracePeriodSeconds`). Se o seu `Shutdown` espera 20 segundos e o Docker mata em 10, o desligamento gracioso nunca termina. Ajuste os dois juntos: o prazo do processo é sempre um pouco menor que o do orquestrador. O capítulo de Kubernetes do Nível 3 volta a esse ponto com o `preStop`.
+</Callout>
+
+## O scraper que obedece ao contexto
+
+O scraper do Nível 1 roda um `for` infinito sobre o ticker e usa `context.Background()` nas queries. Ele nunca para: quando o `main` sai, o processo morre com feeds no meio do caminho. A nova versão recebe o `ctx` e o consulta em dois lugares: entre as rodadas (no `select`) e dentro de cada busca (as queries e a requisição HTTP recebem o contexto).
+
+```go
+// scraper.go
+package main
+
+import (
+	"context"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/seu-usuario/agregador/internal/database"
+)
+
+const tempoMaximoPorFeed = 30 * time.Second
+
+func iniciarScraping(ctx context.Context, db database.Querier, concorrencia int, intervalo time.Duration) {
+	log.Printf("scraper: %d feeds a cada %s", concorrencia, intervalo)
+	ticker := time.NewTicker(intervalo)
+	defer ticker.Stop()
+
+	for {
+		buscarRodada(ctx, db, concorrencia) // a primeira rodada roda na hora
+		select {
+		case <-ctx.Done():
+			log.Println("scraper: encerrado")
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func buscarRodada(ctx context.Context, db database.Querier, concorrencia int) {
+	feeds, err := db.ProximosFeedsParaBuscar(ctx, int32(concorrencia))
+	if err != nil {
+		if ctx.Err() == nil { // erro de verdade, não desligamento
+			log.Println("scraper: buscando a próxima leva de feeds:", err)
+		}
+		return
+	}
+
+	var wg sync.WaitGroup
+	for _, feed := range feeds {
+		wg.Go(func() {
+			buscarFeed(ctx, db, feed)
+		})
+	}
+	wg.Wait()
+}
+
+func buscarFeed(ctx context.Context, db database.Querier, feed database.Feed) {
+	ctx, cancel := context.WithTimeout(ctx, tempoMaximoPorFeed)
+	defer cancel()
+
+	if _, err := db.MarcarFeedBuscado(ctx, feed.ID); err != nil {
+		log.Printf("scraper: marcando %s: %v", feed.Url, err)
+		return
+	}
+
+	rssFeed, err := urlParaFeed(ctx, feed.Url)
+	if err != nil {
+		log.Printf("scraper: buscando %s: %v", feed.Url, err)
+		return
+	}
+
+	for _, item := range rssFeed.Channel.Item {
+		if ctx.Err() != nil {
+			return // desligando ou estourou o prazo: o resto fica para a próxima rodada
+		}
+		salvarPost(ctx, db, feed.ID, item) // igual ao do capítulo de posts, agora com ctx
+	}
+	log.Printf("scraper: %s, %d posts lidos", feed.Nome, len(rssFeed.Channel.Item))
+}
+```
+
+Detalhes que fazem diferença:
+
+- O laço chama `buscarRodada` **antes** do `select`, o que preserva o comportamento de disparar a primeira rodada na hora, sem esperar o primeiro tique.
+- `wg.Go` (Go 1.25) faz o `Add(1)`, o `go` e o `defer Done()` numa chamada só. Com a variável de laço por iteração (Go 1.22+), cada goroutine recebe o seu `feed` sem a cópia manual `feed := feed` dos tutoriais antigos.
+- O prazo de 30 segundos é por feed: um servidor lento derruba só a própria busca, não a rodada inteira.
+- Como `url` é única na tabela `posts`, interromper um feed no meio não corrompe nada: os posts que faltaram entram na próxima rodada.
+
+## Requisições de saída com contexto
+
+O `http.Client{Timeout: 10 * time.Second}` do Nível 1 já limita cada busca, mas não sabe do desligamento: um feed lento segura o processo por até 10 segundos depois do `SIGTERM`. `http.NewRequestWithContext` amarra a requisição ao contexto:
+
+```go
+// rss.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+var clienteRSS = &http.Client{Timeout: 10 * time.Second}
+
+func urlParaFeed(ctx context.Context, url string) (RSSFeed, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return RSSFeed{}, fmt.Errorf("montando a requisição: %w", err)
+	}
+	req.Header.Set("User-Agent", "agregador/1.0")
+
+	resp, err := clienteRSS.Do(req)
+	if err != nil {
+		return RSSFeed{}, err // já contém a URL e, se for o caso, context.Canceled
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return RSSFeed{}, fmt.Errorf("status inesperado: %s", resp.Status)
+	}
+
+	dados, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return RSSFeed{}, fmt.Errorf("lendo o corpo: %w", err)
+	}
+	return parsearRSS(dados)
+}
+```
+
+O `Timeout` do cliente continua como rede de segurança (ele vale mesmo para quem esquecer o contexto), e o contexto acrescenta o cancelamento. O cliente agora é uma variável do pacote, criada uma vez: criar um `http.Client` por chamada desperdiça o pool de conexões do `Transport`.
+
+## Valores no contexto, com moderação
+
+`context.WithValue` pendura um valor no contexto, e é tentador usá-lo para passar o usuário autenticado ou a conexão do banco. Resista: o compilador não verifica o que está lá, e a função passa a ter dependências invisíveis na assinatura. A regra é usar valores só para dados do escopo da requisição que atravessam APIs sem fazer parte delas, como o ID da requisição e o trace. Quando usar, a chave é de um tipo não exportado, para nenhum outro pacote colidir com ela:
+
+```go
+// exemplo isolado
+type chaveContexto int
+
+const chaveRequestID chaveContexto = iota
+
+func comRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, chaveRequestID, id)
+}
+
+func requestIDDe(ctx context.Context) string {
+	id, _ := ctx.Value(chaveRequestID).(string) // ausente vira ""
+	return id
+}
+```
+
+O capítulo de configuração e logging usa exatamente esse padrão para o request ID.
+
+## O que esta versão ainda não faz
+
+O `agregador` agora respeita prazos e desliga sem perder trabalho, mas os erros ainda são tratados no atacado: qualquer falha do banco vira 500, uma inscrição duplicada aparece como erro interno e o scraper ainda reconhece post repetido comparando texto de mensagem. O próximo capítulo usa `%w`, `errors.Is` e `errors.As` para distinguir "não encontrado", "já existe" e "falha de verdade", e responder o status HTTP correto para cada caso.
+
+## Na entrevista
+
+**Para que serve o context em Go?** Para propagar cancelamento, prazos e valores do escopo de uma operação através de chamadas e goroutines. Quem recebe um contexto observa `ctx.Done()` e para de trabalhar quando ele é fechado, liberando conexões e goroutines.
+
+**Qual a diferença entre context.Canceled e context.DeadlineExceeded?** `Canceled` significa que alguém chamou a função `cancel` (ou um ancestral foi cancelado, como quando o cliente HTTP desconecta). `DeadlineExceeded` significa que o prazo de `WithTimeout` ou `WithDeadline` venceu. Os dois são verificados com `errors.Is`.
+
+**Por que configurar timeouts no http.Server?** Porque o padrão é não ter limite nenhum, e um cliente lento ou malicioso segura conexões indefinidamente. `ReadHeaderTimeout` protege contra slowloris, `ReadTimeout` e `WriteTimeout` limitam a duração da troca e `IdleTimeout` fecha conexões keep-alive paradas.
+
+**Como funciona o graceful shutdown?** O processo captura `SIGTERM` com `signal.NotifyContext`, chama `Shutdown` com um prazo, que fecha os listeners e espera as requisições ativas terminarem, e cancela o contexto dos trabalhos em segundo plano. Se o prazo vencer, `Close` encerra o restante.
+
+**Posso guardar um context num campo de struct?** Não é recomendado. O contexto pertence a uma operação e deve ser passado como primeiro parâmetro. Guardá-lo num objeto faz chamadas futuras usarem um contexto já cancelado ou com prazo errado.
+
+## Pratique
+
+1. Rode o `agregador`, inicie uma requisição a `GET /v1/posts` e pressione Ctrl+C. Confira nos logs a ordem: sinal recebido, scraper encerrado, servidor encerrado. Depois rode com `docker stop` (ou `kill -TERM`) e verifique o mesmo comportamento.
+2. Crie uma rota temporária `GET /v1/lento` que faz `select` entre `time.After(30 * time.Second)` e `r.Context().Done()`. Chame com `curl --max-time 2` e registre no log o `r.Context().Err()` que o handler recebeu.
+3. Aplique `middleware.Timeout(10 * time.Second)` do chi (que deriva o contexto de cada requisição com esse prazo) ao `v1Router` e explique, num comentário, por que o `WriteTimeout` de 15 segundos precisa ser maior que ele.
+4. Teste o scraper sem esperar minutos reais: com `testing/synctest` (estável no Go 1.25), rode `iniciarScraping` dentro de `synctest.Test` com um Querier falso, avance o relógio virtual com `time.Sleep` e verifique que, depois de cancelar o contexto, a função retorna.
+5. Troque o `fmt.Errorf("status inesperado...")` de `urlParaFeed` para incluir a URL, e faça `buscarFeed` registrar de forma diferente os casos de `context.DeadlineExceeded` (feed lento) e de outros erros.
+
+<Quiz question="Um handler deriva ctx com context.WithTimeout(r.Context(), 3*time.Second). O cliente desconecta após 1 segundo. O que acontece com ctx?" options={["Nada, ele só termina após 3 segundos","É cancelado na hora, porque o pai foi cancelado","É cancelado e Err devolve DeadlineExceeded","Gera panic no handler"]} answer={1} explanation="Cancelamento desce pela árvore: quando o contexto da requisição é cancelado pela desconexão, todos os filhos são cancelados junto, e Err devolve context.Canceled." />
+
+<Quiz question="O que http.Server.Shutdown faz com as requisições em andamento?" options={["Interrompe todas imediatamente","Ignora e encerra o processo","Devolve 503 para todas","Para de aceitar conexões novas e espera as ativas terminarem até o prazo do contexto"]} answer={3} explanation="Shutdown fecha os listeners e as conexões ociosas e espera as ativas. Se o contexto passado vencer, ele devolve o erro do contexto e cabe a você chamar Close." />
+
+<Quiz question="Qual verificação do go vet acusa um cancel descartado de context.WithTimeout?" options={["lostcancel","shadow","printf","copylocks"]} answer={0} explanation="A análise lostcancel aponta funções de cancelamento que não são chamadas em todos os caminhos, o que vaza timers e registros no contexto pai." />
+
+## Base no CodeForge
+
+- [Go: Scraper concorrente de feeds RSS](/learn/carreira-go/go-scraper-concorrente-rss): a versão do scraper que este capítulo torna cancelável.
+- [Go: Erros avançados com wrapping, errors.Is e errors.As](/learn/carreira-go/go-erros-avancados-respostas-api): o próximo passo, que distingue os tipos de falha.
+- [Sync e select](/learn/go/sync-e-select): o `select` sobre channels que sustenta `ctx.Done()`.
+- [Canais](/learn/go/canais): por que fechar um channel acorda todos os receptores.
+- [HTTP/1.1](/learn/redes/http-1): conexões keep-alive e o que os timeouts do servidor controlam.
+
+## Referências
+
+- [Pacote context](https://pkg.go.dev/context)
+- [Go Concurrency Patterns: Context](https://go.dev/blog/context)
+- [Pacote net/http: Server e Shutdown](https://pkg.go.dev/net/http#Server.Shutdown)
+- [Pacote os/signal: NotifyContext](https://pkg.go.dev/os/signal#NotifyContext)
+- [Pacote testing/synctest](https://pkg.go.dev/testing/synctest)
