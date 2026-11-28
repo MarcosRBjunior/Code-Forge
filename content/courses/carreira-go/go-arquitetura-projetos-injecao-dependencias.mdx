@@ -75,14 +75,16 @@ package feeds
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/google/uuid"
 )
 
 var (
-	ErrFeedJaExiste   = errors.New("feed já cadastrado")
-	ErrNaoEncontrado  = errors.New("recurso não encontrado")
+	ErrFeedJaExiste    = errors.New("feed já cadastrado")
+	ErrNaoEncontrado   = errors.New("recurso não encontrado")
+	ErrEntradaInvalida = errors.New("entrada inválida")
 )
 
 // Repositorio define apenas o que o serviço de feeds precisa do banco.
@@ -106,7 +108,7 @@ func NovoServico(repo Repositorio, logger *slog.Logger) *Servico {
 
 func (s *Servico) Criar(ctx context.Context, usuarioID uuid.UUID, nome, url string) (Feed, error) {
 	if nome == "" {
-		return Feed{}, errors.New("nome do feed é obrigatório")
+		return Feed{}, fmt.Errorf("%w: nome do feed é obrigatório", ErrEntradaInvalida)
 	}
 	feed, err := s.repo.CriarFeedComInscricao(ctx, usuarioID, nome, url)
 	if err != nil {
@@ -123,7 +125,7 @@ Perceba o ganho imediato:
 - Se amanhã `internal/database` ganhar 40 métodos de posts e usuários, `feeds.Repositorio` continua com os 3 métodos de que precisa.
 - Nos testes unitários de `feeds`, você escreve um `repositorioFalso` em 15 linhas de Go sem precisar de framework de mock nem de Docker.
 
-Já o pacote `internal/database` não precisa nem importar `internal/feeds` se devolver tipos próprios ou se um pequeno adaptador fizer a ponte — e `NovoRepositorio(pool)` devolve `*PostgresRepositorio` (struct concreta), não uma interface.
+Já o pacote `internal/database` não precisa nem importar `internal/feeds` se devolver tipos próprios ou se um pequeno adaptador fizer a ponte — e `NovoFeedRepositorio(db, queries)` devolve `*FeedRepositorio` (struct concreta), não uma interface.
 
 ## A raiz de composição no `cmd/api/main.go`
 
@@ -135,10 +137,11 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
 	"os"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/seu-usuario/agregador/internal/api"
 	"github.com/seu-usuario/agregador/internal/config"
 	"github.com/seu-usuario/agregador/internal/database"
@@ -151,15 +154,15 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	db, err := sql.Open("pgx", cfg.DBURL)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer db.Close()
 
 	// 1. Camada de persistência
-	queries := database.New(pool)
-	feedRepo := database.NovoFeedRepositorio(pool, queries)
+	queries := database.New(db)
+	feedRepo := database.NovoFeedRepositorio(db, queries)
 
 	// 2. Camada de serviço
 	feedServico := feeds.NovoServico(feedRepo, logger)
@@ -174,7 +177,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 }
 ```
 
-Ler o `main.go` de cima para baixo mostra exatamente o grafo de dependências da aplicação inteira: quem depende de quem, em que ordem tudo sobe e em que ordem (`defer`) tudo fecha. Se você esquecer uma dependência, o compilador avisa na hora — não em runtime quando uma rota específica for chamada.
+Ler o `main.go` de cima para baixo mostra exatamente o grafo de dependências da aplicação inteira: quem depende de quem, em que ordem tudo sobe e em que ordem (`defer`) tudo fecha. Se você esquecer um argumento de um construtor, o compilador avisa na hora — não em runtime quando uma rota específica for chamada. Com structs de dependências como `api.Dependencias`, um campo esquecido compila e fica `nil`, por isso `api.NovoServidor` deve conferir os campos obrigatórios.
 
 ## E o handler HTTP?
 
@@ -204,7 +207,7 @@ func (s *Servidor) handleCriarFeed(w http.ResponseWriter, r *http.Request) {
 		Nome string `json:"nome"`
 		URL  string `json:"url"`
 	}
-	if err := lerJSON(w, r, &corpo); err != nil {
+	if err := decodificarJSON(w, r, &corpo); err != nil {
 		responderErro(w, http.StatusBadRequest, "JSON inválido")
 		return
 	}
@@ -213,6 +216,10 @@ func (s *Servidor) handleCriarFeed(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, feeds.ErrFeedJaExiste) {
 			responderErro(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, feeds.ErrEntradaInvalida) {
+			responderErro(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
 		responderErroInterno(w, r, s.logger, err)
@@ -251,7 +258,7 @@ Se o pacote `a` precisa do pacote `b` e `b` precisa de `a`, o compilador Go recu
 
 1. Separe o handler de `POST /v1/inscricoes` do `agregador` para que ele chame um método `Inscrever(ctx, usuarioID, feedID)` em `internal/feeds`, sem nenhuma consulta SQL no pacote `api`.
 2. Defina uma interface `RepositorioInscricoes` em `internal/feeds` com apenas os métodos usados pelo serviço e escreva um teste unitário com um fake em memória cobrindo o caso de inscrição duplicada.
-3. Confira com `go list ./...` se `internal/feeds` não importa `net/http` nem `internal/database`.
+3. Confira com `go list -f '{{.Imports}}' ./internal/feeds` se `internal/feeds` não importa `net/http` nem `internal/database`.
 
 <Quiz question="Em Go idiomático, onde deve ficar a definição da interface que abstrai o acesso ao banco de dados para o serviço de feeds?" options={["No pacote internal/database, junto da implementação PostgreSQL","Em um pacote global internal/interfaces importado por todos","No pacote internal/feeds (quem consome), declarando apenas os métodos que o serviço usa","No arquivo main.go, para centralizar o wiring"]} answer={2} explanation="Interfaces em Go são satisfeitas implicitamente. Defini-las no consumidor mantém o serviço desacoplado do pacote de banco e reduz a interface ao mínimo necessário." />
 

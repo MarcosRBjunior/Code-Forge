@@ -148,14 +148,22 @@ Nas chamadas de saída, o transporte do `otelhttp` cria o span do cliente e inje
 
 ## Spans manuais no scraper
 
-O scraper não recebe requisições: cada ciclo do ticker começa um trace novo, e cada feed vira um span filho. Spans manuais seguem sempre o mesmo ritual: `tracer.Start` devolve um contexto novo (que deve ser passado adiante, senão os filhos ficam órfãos) e um span que precisa terminar com `End`.
+O scraper não recebe requisições: cada rodada começa um trace novo, e o download de cada feed vira um span filho. Spans manuais seguem sempre o mesmo ritual: `tracer.Start` devolve um contexto novo (que deve ser passado adiante, senão os filhos ficam órfãos) e um span que precisa terminar com `End`.
 
 ```go
-// internal/scraper/scraper.go (trecho)
+// internal/scraper/scraper.go (trechos)
 var tracer = otel.Tracer("github.com/seu-usuario/agregador/internal/scraper")
 
-func (s *Scraper) buscarFeed(ctx context.Context, feed database.Feed) (err error) {
-	ctx, span := tracer.Start(ctx, "scraper.buscarFeed", trace.WithAttributes(
+func (s *Scraper) Rodada(ctx context.Context) error {
+	ctx, span := tracer.Start(ctx, "scraper.rodada")
+	defer span.End()
+	// daqui em diante, o Rodada do capítulo de padrões de concorrência sem mudanças:
+	// os estágios do pipeline recebem este ctx, e os spans deles nascem como filhos
+	// ...
+}
+
+func (s *Scraper) baixar(ctx context.Context, feed database.Feed) (d download, err error) {
+	ctx, span := tracer.Start(ctx, "scraper.baixar", trace.WithAttributes(
 		attribute.String("feed.id", feed.ID.String()),
 		attribute.String("url.full", feed.Url),
 	))
@@ -169,17 +177,11 @@ func (s *Scraper) buscarFeed(ctx context.Context, feed database.Feed) (err error
 		s.metricas.FeedsBuscados.WithLabelValues(resultado).Inc()
 		span.End()
 	}()
-
-	// busca e parse do capítulo de padrões de concorrência, agora com o ctx do span
-	conteudo, err := s.baixar(ctx, feed.Url)
-	if err != nil {
-		return fmt.Errorf("buscar %s: %w", feed.Url, err)
-	}
-	return s.salvarPosts(ctx, feed, conteudo)
+	return s.baixarFeed(ctx, feed) // o corpo antigo do baixar, só renomeado
 }
 ```
 
-O retorno nomeado `err` permite que o `defer` veja o erro final, qualquer que seja o `return` que o produziu. Um span sem `End` nunca é exportado e fica preso na memória; num laço, extraia o corpo para uma função, porque um `defer` dentro do laço só roda quando a função inteira retorna. Use nomes de atributos das convenções semânticas (`url.full`, `http.route`, `db.system`) sempre que existirem: os back-ends de tracing os reconhecem e montam telas a partir deles.
+O retorno nomeado `err` permite que o `defer` veja o erro final, qualquer que seja o `return` que o produziu. O `Scraper` ganha o campo `metricas *metricas.Metricas`, recebido pelo construtor (o pacote de métricas aparece adiante), e o `SalvarPosts` do `ArmazemPG` abre do mesmo jeito o span `scraper.salvarPosts`, com o número de posts como atributo. Um span sem `End` nunca é exportado e fica preso na memória; num laço, extraia o corpo para uma função, porque um `defer` dentro do laço só roda quando a função inteira retorna. Use nomes de atributos das convenções semânticas (`url.full`, `http.route`, `db.system`) sempre que existirem: os back-ends de tracing os reconhecem e montam telas a partir deles.
 
 ## Propagação pelo outbox e pelo Kafka
 
@@ -258,7 +260,7 @@ func ExtrairDoRecord(ctx context.Context, r *kgo.Record) context.Context {
 }
 ```
 
-O fluxo fica assim: o scraper chama `telemetria.Contexto(ctx)` dentro da transação e grava o resultado em `trace_contexto`; o relay, ao ler o evento, faz `ctx = telemetria.ContextoDe(ctx, evento.TraceContexto)`, abre um span do tipo produtor (`trace.WithSpanKind(trace.SpanKindProducer)`) e chama `InjetarNoRecord` antes do `ProduceSync`; o notificador, para cada record, faz `ctx := telemetria.ExtrairDoRecord(ctx, rec)` e abre um span do tipo consumidor. No Jaeger, o trace do ciclo do scraper passa a mostrar, abaixo do span do feed, a publicação e o processamento no notificador, com o tempo que o evento ficou parado no outbox e no tópico. Se preferir algo pronto, o plugin `github.com/twmb/franz-go/plugin/kotel` instrumenta o cliente por hooks; o carrier manual continua útil para entender o que ele faz.
+O fluxo fica assim: o scraper chama `telemetria.Contexto(ctx)` dentro da transação do `SalvarPosts`, com o contexto do span `scraper.salvarPosts`, e grava o resultado em `trace_contexto`; o relay, ao ler o evento, faz `ctx = telemetria.ContextoDe(ctx, evento.TraceContexto)`, abre um span do tipo produtor (`trace.WithSpanKind(trace.SpanKindProducer)`) e chama `InjetarNoRecord` antes do `ProduceSync`; o notificador, para cada record, faz `ctx := telemetria.ExtrairDoRecord(ctx, rec)` e abre um span do tipo consumidor. No Jaeger, o trace da rodada do scraper passa a mostrar, abaixo do span da gravação, a publicação e o processamento no notificador, com o tempo que o evento ficou parado no outbox e no tópico. Se preferir algo pronto, o plugin `github.com/twmb/franz-go/plugin/kotel` instrumenta o cliente por hooks; o carrier manual continua útil para entender o que ele faz.
 
 ## Métricas com o Prometheus
 
