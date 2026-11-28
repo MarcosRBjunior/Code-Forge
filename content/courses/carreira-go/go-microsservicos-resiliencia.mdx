@@ -5,7 +5,7 @@ kind: lesson
 
 Em um único processo, chamar outra função ou falha ou retorna. Quando o `agregador` se divide em serviços — a API, o `cmd/scraper` buscando feeds externos na internet e o `cmd/notificador` consumindo eventos do Kafka para enviar alertas — a rede entra no caminho. Servidores RSS caem por 30 segundos, o serviço de envio de notificações devolve `503` durante um pico, e mensagens do Kafka chegam duplicadas após uma queda do consumidor.
 
-Sem proteção, o código reage do pior jeito possível: um retry imediato em loop multiplica o tráfego sobre um serviço já sufocado (retry storm), uma fila de requisições esperando um serviço morto esgota as goroutines e conexões disponíveis, e processar o mesmo evento duas vezes envia duas notificações para o usuário. Aqui você adiciona três mecanismos essenciais de resiliência ao `agregador`: retries com backoff exponencial e jitter, circuit breaker para falhar rápido quando o destino está fora e idempotência na ponta que recebe.
+Sem proteção, o código reage do pior jeito possível: um retry imediato em loop multiplica o tráfego sobre um serviço já sufocado (retry storm), uma fila de requisições esperando um serviço morto esgota as goroutines e conexões disponíveis, e processar o mesmo evento duas vezes envia duas notificações para o usuário. Aqui você adiciona três mecanismos essenciais de resiliência ao `agregador`: retries com backoff exponencial e jitter, circuit breaker para falhar rápido quando o destino está fora e idempotência na ponta que recebe. Com eles, o `cmd/notificador` finalmente entrega as notificações que o capítulo anterior deixou em `notificacoes` com `enviada_em` nulo, chamando um serviço externo de envio de e-mail sem derrubá-lo nem ser derrubado por ele.
 
 **Você vai aprender:**
 
@@ -55,10 +55,8 @@ func Retry(ctx context.Context, maxTentativas int, base time.Duration, fn func(c
 
 		// Backoff exponencial com full jitter: evita que todas as réplicas
 		// tentem no mesmo milissegundo (thundering herd).
-		teto := base << tentativa
-		if teto > 10*time.Second {
-			teto = 10 * time.Second
-		}
+		// o min no deslocamento evita estouro de int64 com muitas tentativas
+		teto := min(base<<min(tentativa, 20), 10*time.Second)
 		espera := time.Duration(rand.Int64N(int64(teto) + 1))
 
 		timer := time.NewTimer(espera)
@@ -143,7 +141,7 @@ func NovoCliente(baseURL string) *Cliente {
 Note o `IsSuccessful`: se o usuário cadastrou um endereço de e-mail inválido e o destino devolveu `422`, o serviço destino está saudável — esse erro não deve abrir o circuit breaker para todo mundo. E se o circuit breaker estiver aberto, o consumidor ou a API podem aplicar um **fallback** (por exemplo, registrar métrica e enfileirar para reprocessamento posterior, ou devolver cache antigo na leitura).
 
 <Callout type="warning" title="Ordem certa: Circuit Breaker por fora ou por dentro do Retry?">
-Se você coloca o retry por fora do circuit breaker, 3 tentativas do mesmo pedido contam como 3 falhas imediatas e podem abrir o circuito cedo demais (e continuar tentando quando já abriu). O mais comum é: ou o retry envolve uma chamada única protegida pelo circuit breaker que para imediatamente ao receber `gobreaker.ErrOpenState`, ou o circuit breaker envolve o bloco de retry inteiro contando a operação lógica como uma falha só. Nunca faça retry quando o erro for `ErrOpenState`.
+Há duas montagens válidas. Com o retry **por fora** (cada tentativa passa pelo circuit breaker), cada tentativa conta como uma chamada no disjuntor: 3 tentativas de um mesmo pedido viram 3 falhas, o que faz o circuito abrir mais cedo, e o retry precisa parar na hora quando recebe `gobreaker.ErrOpenState` (ou `ErrTooManyRequests`, em Half-Open). Com o circuit breaker **por fora** (envolvendo o bloco de retry inteiro), a operação lógica conta como uma falha só, mas cada falha demora o tempo de todas as tentativas. O `agregador` usa a primeira forma, adiante. Em qualquer uma delas, nunca faça retry quando o erro for `ErrOpenState`: insistir num circuito aberto é exatamente o tráfego que ele existe para cortar.
 </Callout>
 
 ## Idempotência: seguro para repetir
@@ -154,26 +152,221 @@ Há duas formas práticas de implementar no `agregador`:
 
 ### 1. No consumidor Kafka (`cmd/notificador`)
 
-Cada evento publicado pelo outbox já tem um `id` único (`UUID`). O consumidor grava o `evento_id` numa tabela `eventos_processados` **dentro da mesma transação** em que grava a notificação:
+O consumidor do capítulo anterior já é idempotente por uma chave natural: o `UNIQUE (usuario_id, post_id)` de `notificacoes`, com `ON CONFLICT DO NOTHING`, transforma o segundo processamento do mesmo evento num no-op. Quando o efeito não tem uma chave natural assim, o padrão geral usa o `evento_id` que o outbox gera para cada evento. O consumidor grava esse ID numa tabela `eventos_processados` (com `evento_id UUID PRIMARY KEY` e `processado_em TIMESTAMP NOT NULL`) **dentro da mesma transação** em que aplica o efeito:
 
 ```sql
--- sql/queries/notificacoes.sql
+-- sql/queries/eventos.sql
 -- name: RegistrarEventoProcessado :execrows
 INSERT INTO eventos_processados (evento_id, processado_em)
 VALUES ($1, NOW())
 ON CONFLICT (evento_id) DO NOTHING;
 ```
 
-Se `RegistrarEventoProcessado` retornar `0` linhas afetadas, o evento já foi processado antes: o consumidor faz `CommitRecords` do offset e segue adiante sem enviar a notificação de novo.
+Se `RegistrarEventoProcessado` devolver `0` linhas afetadas, o evento já foi tratado: o consumidor desfaz a transação, passa para a próxima mensagem, e o offset é confirmado normalmente no fim do lote com `CommitUncommittedOffsets`. O limite dessa técnica é que só efeitos **no mesmo banco** cabem na transação. Um e-mail enviado não sofre rollback, e é por isso que o consumidor não envia nada: ele só grava a notificação, e a entrega usa a segunda forma de idempotência.
 
 ### 2. Em endpoints HTTP (`Idempotency-Key`)
 
-Para rotas `POST` críticas (como criação de assinatura ou disparo de cobrança/webhook), o cliente envia o cabeçalho `Idempotency-Key: <uuid>`. O servidor:
+Para rotas `POST` críticas (como criação de assinatura ou disparo de cobrança/webhook), o cliente envia o cabeçalho `Idempotency-Key` com um UUID que identifica a operação, e repete o mesmo valor em todas as tentativas. O servidor:
 
 1. Confere se já existe um registro com `(usuario_id, chave_idempotencia)` no PostgreSQL ou Redis.
 2. Se existir e o payload for idêntico, devolve a mesma resposta salva (`status` + `body`) sem executar o caso de uso de novo.
 3. Se existir mas o corpo da requisição for diferente, devolve `422` ou `409` avisando que a chave foi reutilizada com outro conteúdo.
 4. Se não existir, executa a operação, salva a resposta e devolve ao cliente.
+
+Na prática, o registro é criado no passo 1 com uma inserção que falha se a chave já existe (`ON CONFLICT DO NOTHING` ou `SET NX` no Redis), marcando a operação como "em andamento"; assim duas tentativas simultâneas com a mesma chave não executam o caso de uso duas vezes, e a segunda recebe `409` até a primeira terminar. Provedores de pagamento e de e-mail oferecem esse contrato, e é dele que o `agregador` depende na entrega a seguir.
+
+## Entregando as notificações
+
+Agora as peças se juntam. O serviço de envio de e-mail (um provedor externo, ou um serviço interno de outro time) recebe `POST /v1/envios` com o destinatário e o conteúdo. O cliente do `agregador` faz cada tentativa passar pelo circuit breaker, repete só o que é transitório e manda em toda tentativa o mesmo cabeçalho `Idempotency-Key`, igual ao ID da notificação, para que o provedor descarte as repetições:
+
+```go
+// internal/notificacao/cliente.go (continuação)
+// imports acrescidos: bytes, encoding/json, fmt, io e github.com/google/uuid
+
+type Mensagem struct {
+	ID     uuid.UUID `json:"id"` // o ID da notificação, que também é a chave de idempotência
+	Email  string    `json:"email"`
+	Titulo string    `json:"titulo"`
+	URL    string    `json:"url"`
+}
+
+func (c *Cliente) Enviar(ctx context.Context, m Mensagem) error {
+	corpo, err := json.Marshal(m)
+	if err != nil {
+		return resiliencia.ErrPermanente{Err: err}
+	}
+	return resiliencia.Retry(ctx, 4, 200*time.Millisecond, func(ctx context.Context) error {
+		_, err := c.cb.Execute(func() ([]byte, error) {
+			return c.enviarUmaVez(ctx, m.ID, corpo)
+		})
+		if errors.Is(err, gobreaker.ErrOpenState) || errors.Is(err, gobreaker.ErrTooManyRequests) {
+			// circuito aberto: o Retry para aqui, e quem chamou decide o que fazer
+			return resiliencia.ErrPermanente{Err: err}
+		}
+		return err
+	})
+}
+
+func (c *Cliente) enviarUmaVez(ctx context.Context, id uuid.UUID, corpo []byte) ([]byte, error) {
+	// o corpo é recriado a cada tentativa: um io.Reader já lido não pode ser reenviado
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/envios", bytes.NewReader(corpo))
+	if err != nil {
+		return nil, resiliencia.ErrPermanente{Err: err}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", id.String())
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err // timeout, conexão recusada ou reiniciada: transitório
+	}
+	defer resp.Body.Close()
+	resposta, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case resp.StatusCode < 300:
+		return resposta, nil
+	case resp.StatusCode == http.StatusTooManyRequests,
+		resp.StatusCode == http.StatusRequestTimeout,
+		resp.StatusCode >= 500:
+		return nil, fmt.Errorf("serviço de envio: status %d", resp.StatusCode)
+	default:
+		return nil, resiliencia.ErrPermanente{Err: fmt.Errorf("serviço de envio recusou: status %d", resp.StatusCode)}
+	}
+}
+```
+
+Repare em quem conta como falha para o disjuntor. Um `422` por e-mail inválido volta como `ErrPermanente`, que o `IsSuccessful` trata como sucesso: o destino respondeu, está saudável. Já o `ErrPermanente` criado para o circuito aberto nasce fora do `Execute` e não é contado. E como `ErrPermanente` tem `Unwrap`, quem recebe o erro final ainda consegue perguntar `errors.Is(err, gobreaker.ErrOpenState)`.
+
+As notificações pendentes saem do banco com três queries novas:
+
+```sql
+-- sql/queries/notificacoes.sql (acréscimos)
+-- name: NotificacoesPendentes :many
+SELECT n.id, n.tentativas, u.email, p.titulo, p.url
+FROM notificacoes n
+JOIN usuarios u ON u.id = n.usuario_id
+JOIN posts p ON p.id = n.post_id
+WHERE n.enviada_em IS NULL AND n.tentativas < 5 AND u.email IS NOT NULL
+ORDER BY n.criado_em
+LIMIT $1;
+
+-- name: MarcarNotificacaoEnviada :exec
+UPDATE notificacoes SET enviada_em = NOW() WHERE id = $1;
+
+-- name: RegistrarFalhaNotificacao :exec
+UPDATE notificacoes SET tentativas = tentativas + 1 WHERE id = $1;
+
+-- name: DesistirDaNotificacao :exec
+-- 5 é o máximo de tentativas filtrado em NotificacoesPendentes
+UPDATE notificacoes SET tentativas = 5 WHERE id = $1;
+```
+
+O `email` continua `sql.NullString` no código gerado (a coluna aceita nulo desde o capítulo de segurança, e o sqlc não deduz nada do `WHERE`), por isso o código abaixo lê `n.Email.String`. O entregador roda dentro do `cmd/notificador`, ao lado do consumidor do Kafka:
+
+```go
+// internal/notificador/entregador.go
+package notificador
+
+// imports: context, errors, log/slog, time, gobreaker, errgroup,
+// internal/database, internal/notificacao e internal/resiliencia
+
+type Enviador interface {
+	Enviar(ctx context.Context, m notificacao.Mensagem) error
+}
+
+type Entregador struct {
+	q      database.Querier
+	envio  Enviador
+	limite int // bulkhead: envios simultâneos ao serviço externo
+	log    *slog.Logger
+}
+
+func NovoEntregador(q database.Querier, envio Enviador, limite int, log *slog.Logger) *Entregador {
+	return &Entregador{q: q, envio: envio, limite: limite, log: log}
+}
+
+func (e *Entregador) Executar(ctx context.Context, intervalo time.Duration) {
+	ticker := time.NewTicker(intervalo)
+	defer ticker.Stop()
+	for {
+		if err := e.rodada(ctx); err != nil && ctx.Err() == nil {
+			e.log.Error("rodada de entrega falhou", "erro", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (e *Entregador) rodada(ctx context.Context) error {
+	pendentes, err := e.q.NotificacoesPendentes(ctx, 100)
+	if err != nil {
+		return err
+	}
+	var g errgroup.Group
+	g.SetLimit(e.limite)
+	for _, n := range pendentes {
+		g.Go(func() error {
+			e.entregar(ctx, n)
+			return nil // a falha de uma notificação não interrompe as outras
+		})
+	}
+	return g.Wait()
+}
+
+func (e *Entregador) entregar(ctx context.Context, n database.NotificacoesPendentesRow) {
+	err := e.envio.Enviar(ctx, notificacao.Mensagem{
+		ID: n.ID, Email: n.Email.String, Titulo: n.Titulo, URL: n.Url,
+	})
+	var perm resiliencia.ErrPermanente
+	switch {
+	case ctx.Err() != nil:
+		return // encerrando: a notificação continua pendente para a próxima execução
+	case err == nil:
+		err = e.q.MarcarNotificacaoEnviada(ctx, n.ID)
+	case errors.Is(err, gobreaker.ErrOpenState), errors.Is(err, gobreaker.ErrTooManyRequests):
+		return // circuito aberto: fica pendente e não gasta tentativa, a culpa não é dela
+	case errors.As(err, &perm):
+		e.log.Warn("envio recusado, desistindo", "notificacao_id", n.ID, "erro", err)
+		err = e.q.DesistirDaNotificacao(ctx, n.ID)
+	default:
+		e.log.Warn("envio falhou, fica para a próxima rodada", "notificacao_id", n.ID, "erro", err)
+		err = e.q.RegistrarFalhaNotificacao(ctx, n.ID)
+	}
+	if err != nil {
+		e.log.Error("atualizando notificação", "notificacao_id", n.ID, "erro", err)
+	}
+}
+```
+
+A ordem dos `case` importa: o erro de circuito aberto chega embrulhado em `ErrPermanente`, então ele precisa ser testado antes do `errors.As`. O `SetLimit` é o **bulkhead**: por mais notificações que se acumulem, no máximo `limite` goroutines esperam o serviço de e-mail ao mesmo tempo, e o consumo do Kafka, que roda em outra goroutine, não disputa esses recursos.
+
+```go
+// cmd/notificador/main.go (trecho)
+cliente := notificacao.NovoCliente(cfg.URLServicoEnvio)
+entregador := notificador.NovoEntregador(database.New(db), cliente, 8, logger)
+consumidor := notificador.NovoConsumidor(kafka, database.New(db), logger)
+
+var wg sync.WaitGroup
+var errConsumo error
+wg.Go(func() { errConsumo = consumidor.Executar(ctx) })
+wg.Go(func() { entregador.Executar(ctx, 5*time.Second) })
+wg.Wait()
+if errConsumo != nil {
+	logger.Error("notificador parou", "erro", errConsumo)
+	os.Exit(1)
+}
+```
+
+<Callout type="note" title="E se duas réplicas pegarem a mesma notificação?">
+`NotificacoesPendentes` não trava nada: com duas réplicas do notificador, as duas podem ler a mesma linha e enviar a mesma notificação. É aqui que a `Idempotency-Key` paga o investimento: o provedor vê a mesma chave duas vezes e envia um e-mail só. Para não desperdiçar chamadas, a evolução natural é reservar as linhas (uma coluna `reservada_ate` atualizada com `UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED) RETURNING ...`), o mesmo truque do relay do outbox. Repare que travar as linhas com `FOR UPDATE` e segurar a transação aberta durante as chamadas HTTP seria pior: cada envio lento manteria uma conexão do pool e locks presos.
+</Callout>
 
 ## Combinando tudo sem criar uma tempestade
 
@@ -185,19 +378,81 @@ Regras práticas para evitar isso:
 - **Retry apenas na borda mais próxima do erro** (ou com budget limitado, ex.: no máximo 10% do tráfego extra em retries).
 - **Bulkhead (limite de concorrência):** um pool de workers ou semáforo por destino impede que um feed RSS lento ocupe todas as conexões do `cmd/scraper` e atrase os feeds saudáveis.
 
+## Testando a resiliência
+
+Código de resiliência só prova que funciona quando a falha acontece, e esperar o provedor cair em produção não é estratégia de teste. Um `httptest.Server` que falha de propósito reproduz cada cenário em milissegundos:
+
+```go
+// internal/notificacao/cliente_test.go
+package notificacao
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/google/uuid"
+)
+
+func TestEnviarRepeteFalhaTransitoriaComAMesmaChave(t *testing.T) {
+	var chamadas atomic.Int32
+	chaves := make(chan string, 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chaves <- r.Header.Get("Idempotency-Key")
+		if chamadas.Add(1) <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	c := NovoCliente(srv.URL)
+	m := Mensagem{ID: uuid.New(), Email: "ana@exemplo.com", Titulo: "Go 1.25", URL: "https://go.dev/blog/"}
+	if err := c.Enviar(t.Context(), m); err != nil {
+		t.Fatalf("esperava sucesso na terceira tentativa, veio %v", err)
+	}
+	if n := chamadas.Load(); n != 3 {
+		t.Fatalf("esperava 3 chamadas, houve %d", n)
+	}
+	close(chaves)
+	for k := range chaves {
+		if k != m.ID.String() {
+			t.Fatalf("Idempotency-Key %q diferente do ID da notificação", k)
+		}
+	}
+}
+```
+
+O teste verifica as duas promessas do cliente: falhas `503` são repetidas até o sucesso, e todas as tentativas levam a mesma chave, sem a qual o provedor poderia enviar três e-mails. Fechar o channel depois do `Enviar` é seguro porque o handler grava a chave antes de responder, e o cliente só retorna depois da última resposta. Com o backoff real, o teste leva algumas centenas de milissegundos; se incomodar, transforme `maxTentativas` e `base` em campos do `Cliente` e use valores mínimos nos testes. Os outros cenários seguem o mesmo molde: um servidor que devolve `422` precisa receber exatamente uma chamada, e um que devolve `503` sempre precisa, depois de algumas chamadas de `Enviar`, fazer as seguintes falharem com `gobreaker.ErrOpenState` sem tocar no servidor.
+
+## O que esta versão ainda não faz
+
+O `agregador` agora é distribuído e resistente a falhas: o scraper publica eventos, o notificador os consome e entrega com retry, circuit breaker e idempotência. Mas a API ainda vai ao PostgreSQL em cada `GET /v1/feeds` e `GET /v1/posts`, mesmo quando a resposta é a mesma de um segundo atrás, e o rate limit do capítulo de segurança vive na memória de cada processo, o que deixa de valer quando houver várias réplicas. O próximo capítulo coloca o Redis na frente das leituras mais quentes e usa o mesmo Redis para um limite compartilhado.
+
 ## Na entrevista
 
 **Qual é a diferença entre retry com backoff exponencial e circuit breaker?** Retry tenta recuperar de falhas rápidas e isoladas espaçando as tentativas com jitter. Circuit breaker detecta quando um destino está fora por mais tempo e para de chamá-lo temporariamente, falhando rápido para preservar recursos locais e dar tempo ao destino se recuperar.
 
 **Por que usar jitter no backoff exponencial?** Sem aleatoriedade, clientes que falharam no mesmo instante acordam no mesmo instante a cada rodada de retry, criando picos sincronizados (thundering herd) que impedem o serviço destino de se recuperar.
 
-**Como garantir idempotência em um consumidor de eventos?** Usando um identificador único por evento (`evento_id`) e uma tabela de controle (`ON CONFLICT DO NOTHING`) na mesma transação ACID da escrita de negócio — ou usando chaves naturais únicas (como `(feed_id, url_post)` no scraper).
+**Como garantir idempotência em um consumidor de eventos?** Usando um identificador único por evento (`evento_id`) e uma tabela de controle (`ON CONFLICT DO NOTHING`) na mesma transação ACID da escrita de negócio — ou usando uma chave natural única do efeito, como o `UNIQUE (usuario_id, post_id)` de `notificacoes`.
+
+**O que é uma chave de idempotência num endpoint HTTP?** É um identificador gerado pelo cliente e repetido em todas as tentativas da mesma operação. O servidor guarda a resposta associada à chave e, ao ver a chave de novo, devolve a resposta salva em vez de executar a operação outra vez. É o que torna seguro repetir um `POST` depois de um timeout, quando o cliente não sabe se a primeira tentativa teve efeito.
+
+**O que é bulkhead?** É isolar recursos por destino ou por tipo de trabalho, como os compartimentos estanques de um navio. Na prática, um limite de concorrência (semáforo, worker pool ou `errgroup.SetLimit`) por dependência: se o serviço de e-mail fica lento, só as goroutines reservadas a ele esperam, e o resto do processo continua atendendo.
+
+**Quais erros HTTP merecem retry?** Falhas de rede, timeouts, `408`, `429` (respeitando o `Retry-After`) e `5xx` como `502`, `503` e `504`. Os demais `4xx` indicam problema na própria requisição e falhariam de novo. E só se repete uma operação que não é idempotente se houver chave de idempotência.
 
 ## Pratique
 
 1. Envolva o `http.Client` do `cmd/scraper` com a função `Retry` acima, tratando `429` e `5xx` como transitórios e `404`/`400` como `ErrPermanente`.
 2. Escreva um teste com `httptest.NewServer` que devolve `503` nas duas primeiras chamadas e `200` na terceira, e verifique que o `Retry` tem sucesso; depois teste com `400` e garanta que só foi feita 1 chamada.
 3. Adicione uma tabela `eventos_processados` ao `cmd/notificador` e teste enviar o mesmo `evento.ID` duas vezes, conferindo que apenas uma notificação é gravada.
+4. Implemente o `Entregador` e suba um serviço de envio falso (um pequeno `cmd/envio-falso` que devolve `503` aleatoriamente em 30% das chamadas e guarda as chaves já vistas). Confira que nenhuma notificação é enviada duas vezes, mesmo com duas réplicas do notificador.
+5. Escreva o teste do circuito aberto: com um servidor que devolve sempre `503`, chame `Enviar` até o disjuntor abrir e verifique que as chamadas seguintes falham com `gobreaker.ErrOpenState` sem incrementar o contador de requisições do servidor. Depois registre as mudanças de estado com `Settings.OnStateChange` num log `slog`.
+6. Troque `NotificacoesPendentes` por uma reserva com `FOR UPDATE SKIP LOCKED` e uma coluna `reservada_ate`, para que duas réplicas não peguem a mesma notificação.
 
 <Quiz question="Por que uma função de retry em Go deve esperar usando select com timer.C e ctx.Done() em vez de time.Sleep?" options={["Porque time.Sleep trava todas as goroutines do processo","Porque time.Sleep ignora o cancelamento e o deadline do context, mantendo a goroutine bloqueada mesmo depois que o cliente desistiu","Porque time.Sleep não aceita time.Duration","Porque select consome menos memória no heap"]} answer={1} explanation="Se o context for cancelado durante o backoff, o select retorna ctx.Err() imediatamente em vez de desperdiçar tempo e recursos esperando o timer terminar." />
 
@@ -210,9 +465,12 @@ Regras práticas para evitar isso:
 - [Mensageria com Go e Kafka: eventos e o padrão outbox](/learn/carreira-go/go-mensageria-kafka-outbox): de onde vêm as mensagens entregues pelo menos uma vez que exigem idempotência.
 - [Go: context, timeouts, cancelamento e graceful shutdown](/learn/carreira-go/go-context-timeouts-graceful-shutdown): a base de propagação de prazos usada nos retries.
 - [Go: Padrões de concorrência com worker pools, pipelines e errgroup](/learn/carreira-go/go-padroes-concorrencia-worker-pools-pipelines): como limitar concorrência (bulkhead) nos workers.
+- [Go: Erros como valores](/learn/carreira-go/go-erros-como-valores): a base do `ErrPermanente` com `Unwrap` e `errors.As`.
 
 ## Referências
 
 - [AWS Architecture Blog: Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/)
 - [Martin Fowler: Circuit Breaker](https://martinfowler.com/bliki/CircuitBreaker.html)
 - [sony/gobreaker no GitHub](https://github.com/sony/gobreaker)
+- [Pacote github.com/sony/gobreaker/v2](https://pkg.go.dev/github.com/sony/gobreaker/v2)
+- [IETF: rascunho do cabeçalho Idempotency-Key](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)

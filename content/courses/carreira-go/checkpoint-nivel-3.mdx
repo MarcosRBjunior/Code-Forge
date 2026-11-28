@@ -63,12 +63,13 @@ Você vai colocar o **Agregador de RSS distribuído e observável** rodando comp
 3. **Resiliência.** As chamadas HTTP do `cmd/scraper` e do `cmd/notificador` usam retry com backoff exponencial + full jitter apenas para erros transitórios, respeitando `ctx.Done()`. O `cmd/notificador` protege o envio externo com circuit breaker.
 4. **Redis e degradação graciosa.** `GET /v1/feeds` e `GET /v1/posts` usam cache-aside no Redis com `singleflight` e invalidação na escrita. Rate limit distribuído por IP via script Lua. Se o Redis sair do ar, a API continua respondendo consultando o PostgreSQL diretamente (sem retornar `500`).
 5. **Observabilidade e pprof.** Todos os serviços expõem `/metrics` (Prometheus) e `/debug/pprof/` numa porta administrativa separada (`8081`), **nunca** exposta no Service público. Traces OpenTelemetry propagam `traceparent` da API/scraper através dos headers do Kafka até o notificador, e os logs JSON do `slog` incluem `trace_id`.
-6. **Chart Helm completo.** `deploy/charts/agregador` com `values.yaml` e `values-prod.yaml`, hook `pre-install,pre-upgrade` para `cmd/migrar`, probes `/livez` e `/readyz`, `preStop` sleep no pod da API, HPA para a API (sem `replicas` fixo no Deployment quando HPA ativo) e `securityContext` não-root.
+6. **Chart Helm completo.** `deploy/charts/agregador` com `values.yaml` e `values-prod.yaml`, hook `pre-install,pre-upgrade` para `cmd/migrar`, probes de liveness (`/v1/healthz` na API, `/livez` nos serviços de fundo) e readiness (`/readyz`), `preStop` sleep no pod da API, HPA para a API (sem `replicas` fixo no Deployment quando HPA ativo) e `securityContext` não-root.
 
 Um exemplo de como propagar o `traceparent` do OpenTelemetry para dentro dos headers do Kafka no relay do outbox:
 
 ```go
-// internal/outbox/relay.go (trecho)
+// internal/outbox/relay.go (trecho, para cada evento pendente)
+ctx := telemetria.ContextoDe(ctx, ev.TraceContexto) // restaura o contexto gravado pelo scraper
 carrier := propagation.MapCarrier{}
 otel.GetTextMapPropagator().Inject(ctx, carrier)
 
@@ -89,7 +90,7 @@ for k, v := range carrier {
 ### Dicas
 
 - Deixe o `cmd/scraper` com `replicas: 1` e estratégia `Recreate` se ele não tiver eleição de líder, ou use `FOR UPDATE SKIP LOCKED` tanto no relay do outbox quanto na busca de feeds para escalar com segurança.
-- Ao testar o `singleflight` com Redis, lembre de usar `context.WithoutCancel(ctx)` (ou um timeout próprio curto) dentro da função passada ao `Do`, para que o cliente A desistindo no meio não cancele a busca que o cliente B também está esperando.
+- Ao testar o `singleflight` com Redis, lembre de usar `context.WithoutCancel(ctx)` (ou um timeout próprio curto) dentro da função passada ao `Do` ou ao `DoChan`, para que o cliente A desistindo no meio não cancele a busca que o cliente B também está esperando.
 - No Prometheus, nunca coloque IDs de usuário, URLs de feed ou `request_id` como labels de métricas — mantenha apenas labels de baixa cardinalidade como `metodo`, `rota` (padrão do chi, ex. `/v1/feeds/{id}`) e `status`.
 
 ## Revisão rápida
@@ -114,7 +115,7 @@ Endpoints do `pprof` revelam stack traces, alocações de memória e consomem CP
 
 **Como você diagnostica um serviço Go consumindo memória demais em produção?** Primeiro verifico métricas do runtime (`go_memstats_heap_inuse_bytes`, número de goroutines) para distinguir vazamento de goroutines de retenção no heap. Depois faço `port-forward` na porta admin e coleto perfis com `go tool pprof` (`heap` e `goroutine`), comparando dois snapshots (`-base`) para achar o ponto exato que retém referências ou vaza goroutines.
 
-**Por que usar `preStop` sleep antes do `SIGTERM` no Kubernetes?** O envio do `SIGTERM` ao pod e a remoção do IP do pod nos Endpoints/kube-proxy dos nós acontecem em paralelo. Sem uma pausa curta no `preStop` (ex. 5s) enquanto a readiness já falhou, novos pacotes ainda chegam ao pod depois que ele já começou a fechar o servidor.
+**Por que usar `preStop` sleep antes do `SIGTERM` no Kubernetes?** O envio do `SIGTERM` ao pod e a remoção do IP do pod nos Endpoints/kube-proxy dos nós acontecem em paralelo. Sem uma pausa curta no `preStop` (ex. 5s), durante a qual o pod continua atendendo enquanto a remoção dos endpoints se propaga, novas conexões ainda chegam ao pod depois que ele já começou a fechar o servidor.
 
 ## Quizzes do nível
 
