@@ -57,7 +57,7 @@ Três convenções aparecem em todo código Go sério e valem para o `agregador`
 
 ## O contexto da requisição
 
-O servidor HTTP cria um contexto para cada requisição e o expõe em `r.Context()`. Ele é cancelado quando o cliente fecha a conexão, quando o handler termina ou quando o servidor é desligado. Os métodos gerados pelo `sqlc` já recebem `ctx` como primeiro argumento, e desde o Nível 1 os handlers passam `r.Context()`. Agora vale entender por que isso importa: com o driver `pgx`, um contexto cancelado interrompe a espera pela query e libera a conexão do pool, em vez de deixar o banco trabalhando para um cliente que já foi embora.
+O servidor HTTP cria um contexto para cada requisição e o expõe em `r.Context()`. Ele é cancelado quando o cliente fecha a conexão ou quando o handler termina. Atenção: o `Shutdown` do servidor não cancela esse contexto; ele espera as requisições em andamento terminarem. Os métodos gerados pelo `sqlc` já recebem `ctx` como primeiro argumento, e desde o Nível 1 os handlers passam `r.Context()`. Agora vale entender por que isso importa: com o driver `pgx`, um contexto cancelado interrompe a espera pela query e libera a conexão do pool, em vez de deixar o banco trabalhando para um cliente que já foi embora.
 
 Um contexto que só termina quando o cliente desiste não limita nada: um cliente paciente segura a conexão do banco por minutos. Por isso as rotas mais caras recebem um prazo próprio, derivado do contexto da requisição:
 
@@ -114,12 +114,12 @@ func (apiCfg *apiConfig) handlerPostsDoUsuario(w http.ResponseWriter, r *http.Re
 Repare que o prazo é derivado de `r.Context()`, e não de `context.Background()`. Assim valem os dois limites ao mesmo tempo: o que vencer primeiro (cliente desistiu ou 3 segundos) cancela a consulta. Como o filho nunca vive mais que o pai, você pode encurtar prazos em qualquer camada, mas nunca estendê-los.
 
 <Callout type="warning" title="context.Background() dentro de handler desliga o cancelamento">
-Trocar `r.Context()` por `context.Background()` "para não dar erro de contexto cancelado" faz a query continuar rodando depois que o cliente foi embora e impede o desligamento gracioso de interromper o trabalho. Se você precisa de uma tarefa que sobreviva à resposta (gravar uma auditoria, por exemplo), use `context.WithoutCancel(r.Context())`, que mantém os valores e remove o cancelamento de forma explícita, e coloque nela um prazo próprio.
+Trocar `r.Context()` por `context.Background()` "para não dar erro de contexto cancelado" faz a query continuar rodando depois que o cliente foi embora, ocupando uma conexão do pool à toa, e descarta qualquer prazo herdado da requisição (como o de um middleware de timeout). Se você precisa de uma tarefa que sobreviva à resposta (gravar uma auditoria, por exemplo), use `context.WithoutCancel(r.Context())`, que mantém os valores e remove o cancelamento de forma explícita, e coloque nela um prazo próprio.
 </Callout>
 
 ## Timeouts do http.Server
 
-O `http.ListenAndServe(":8080", r)` do Nível 1 usa um `http.Server` com todos os timeouts zerados, ou seja, infinitos. Um cliente pode abrir uma conexão e mandar um byte de cabeçalho a cada minuto (o ataque conhecido como slowloris), e o servidor espera para sempre, ocupando memória e um descritor de arquivo. A solução é criar o `http.Server` de forma explícita:
+O atalho `http.ListenAndServe(":8080", r)` usa um `http.Server` com todos os timeouts zerados, ou seja, infinitos. Um cliente pode abrir uma conexão e mandar um byte de cabeçalho a cada minuto (o ataque conhecido como slowloris), e o servidor espera para sempre, ocupando memória e um descritor de arquivo. Por isso o `agregador` cria o `http.Server` de forma explícita desde o Nível 1, mas lá só o `ReadHeaderTimeout` foi configurado. Agora ele ganha os quatro:
 
 | Campo | O que limita | Valor no `agregador` |
 |---|---|---|
@@ -323,7 +323,7 @@ func buscarFeed(ctx context.Context, db database.Querier, feed database.Feed) {
 		if ctx.Err() != nil {
 			return // desligando ou estourou o prazo: o resto fica para a próxima rodada
 		}
-		salvarPost(ctx, db, feed.ID, item) // igual ao do capítulo de posts, agora com ctx
+		salvarPost(ctx, db, feed.ID, item) // igual ao do capítulo de posts, agora com ctx e database.Querier
 	}
 	log.Printf("scraper: %s, %d posts lidos", feed.Nome, len(rssFeed.Channel.Item))
 }
@@ -341,18 +341,22 @@ Detalhes que fazem diferença:
 O `http.Client{Timeout: 10 * time.Second}` do Nível 1 já limita cada busca, mas não sabe do desligamento: um feed lento segura o processo por até 10 segundos depois do `SIGTERM`. `http.NewRequestWithContext` amarra a requisição ao contexto:
 
 ```go
-// rss.go
+// rss.go (RSSFeed, RSSItem, parsearRSS e parsearData continuam iguais)
 package main
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
 var clienteRSS = &http.Client{Timeout: 10 * time.Second}
+
+const tamanhoMaximoFeed = 10 << 20 // 10 MiB
 
 func urlParaFeed(ctx context.Context, url string) (RSSFeed, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -371,7 +375,7 @@ func urlParaFeed(ctx context.Context, url string) (RSSFeed, error) {
 		return RSSFeed{}, fmt.Errorf("status inesperado: %s", resp.Status)
 	}
 
-	dados, err := io.ReadAll(resp.Body)
+	dados, err := io.ReadAll(io.LimitReader(resp.Body, tamanhoMaximoFeed))
 	if err != nil {
 		return RSSFeed{}, fmt.Errorf("lendo o corpo: %w", err)
 	}
@@ -379,7 +383,7 @@ func urlParaFeed(ctx context.Context, url string) (RSSFeed, error) {
 }
 ```
 
-O `Timeout` do cliente continua como rede de segurança (ele vale mesmo para quem esquecer o contexto), e o contexto acrescenta o cancelamento. O cliente agora é uma variável do pacote, criada uma vez: criar um `http.Client` por chamada desperdiça o pool de conexões do `Transport`.
+O `Timeout` do cliente continua como rede de segurança (ele vale mesmo para quem esquecer o contexto), e o contexto acrescenta o cancelamento. O cliente continua sendo uma variável do pacote, criada uma vez (criar um `http.Client` por chamada desperdiça o pool de conexões do `Transport`), e o `io.LimitReader` continua protegendo a memória contra respostas gigantes.
 
 ## Valores no contexto, com moderação
 
