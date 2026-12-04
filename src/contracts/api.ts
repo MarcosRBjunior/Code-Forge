@@ -3,6 +3,7 @@
  * (tipos) e pelo cliente (tipos inferidos). Por enquanto só o módulo de autenticação.
  */
 import { z } from "zod";
+import { totalScore } from "@/lib/interview";
 
 // ---------------------------------------------------------------------------
 // Primitivos de auth
@@ -77,3 +78,42 @@ export const ApiErrorBody = z.object({
   error: z.object({ code: z.string(), message: z.string(), details: z.unknown().optional() }),
 });
 export type ApiErrorBody = z.infer<typeof ApiErrorBody>;
+
+// ---------------------------------------------------------------------------
+// Entrevista simulada
+// ---------------------------------------------------------------------------
+
+/** Teto de duração gravada (4 h). Acima disso o valor é cortado, nunca recusado: a avaliação não pode ficar presa. */
+export const MAX_INTERVIEW_DURATION_S = 4 * 3600;
+
+const RubricScore = z.number().int().min(1).max(4);
+
+/**
+ * POST /api/interviews. `total` é sempre derivado de `scores` no servidor (o do cliente é ignorado): a invariante
+ * total = totalScore(scores) vale para todo registro gravado (docs/maquinas-de-estado.md, B4).
+ */
+export const SaveInterviewInput = z
+  .object({
+    id: z.uuid(),
+    config: z.object({
+      style: z.enum(["strict", "standard", "coaching"]),
+      level: z.enum(["new-grad", "mid", "senior"]),
+      noRun: z.boolean(),
+      mix: z.object({ easy: z.number().int().min(0).max(3), medium: z.number().int().min(0).max(3), hard: z.number().int().min(0).max(3) }),
+    }),
+    problems: z.array(z.object({ key: z.string().max(200), title: z.string().max(200), difficulty: z.string().max(10), solved: z.boolean() })).max(9),
+    scores: z.object({
+      understanding: RubricScore,
+      approach: RubricScore,
+      implementation: RubricScore,
+      testing: RubricScore,
+      complexity: RubricScore,
+      communication: RubricScore,
+    }),
+    /** Aceito por compatibilidade com clientes antigos e descartado. */
+    total: z.number().optional(),
+    notes: z.string().max(5000).default(""),
+    durationS: z.number().int().min(0).transform((s) => Math.min(s, MAX_INTERVIEW_DURATION_S)),
+  })
+  .transform((input) => ({ ...input, total: totalScore(input.scores) }));
+export type SaveInterviewInput = z.output<typeof SaveInterviewInput>;

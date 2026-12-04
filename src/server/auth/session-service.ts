@@ -28,12 +28,30 @@ export class SessionService {
     private readonly clock: Clock = systemClock,
   ) {}
 
-  async create(userId: string, db: AuthDb = this.db): Promise<IssuedSession> {
+  /**
+   * Abre uma sessão só se a senha do usuário ainda for `passwordHash` (a que quem chama acabou de conferir).
+   * Devolve null se a senha mudou (ou a conta sumiu) entre a conferência e aqui.
+   *
+   * O SELECT ... FOR SHARE trava a linha do usuário contra o UPDATE da troca/redefinição de senha:
+   * - troca em andamento: espera ela terminar, relê a linha com o hash novo e não abre nada;
+   * - sessão aberta antes: a troca espera, e o DELETE de sessões dela já enxerga (e revoga) esta.
+   * Sem isso, um login que conferiu a senha antiga podia gravar a sessão logo depois da revogação e sobreviver
+   * à redefinição (docs/maquinas-de-estado.md, B1). Aceita uma transação (vira savepoint).
+   */
+  async create(userId: string, passwordHash: string, db: AuthDb = this.db): Promise<IssuedSession | null> {
     const token = generateToken();
     const now = this.clock();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
-    await db.insert(sessions).values({ userId, tokenHash: hashToken(token), expiresAt, lastUsedAt: now });
-    return { token, expiresAt };
+    return db.transaction(async (tx) => {
+      const [current] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.id, userId), eq(users.passwordHash, passwordHash)))
+        .for("share");
+      if (!current) return null;
+      await tx.insert(sessions).values({ userId, tokenHash: hashToken(token), expiresAt, lastUsedAt: now });
+      return { token, expiresAt };
+    });
   }
 
   /** Sessão válida e não expirada, com renovação quando resta menos da metade da validade. */

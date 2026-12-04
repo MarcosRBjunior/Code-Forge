@@ -51,7 +51,11 @@ function Room({ pool }: { pool: PoolItem[] }) {
   );
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const id = useRef(crypto.randomUUID());
+  /** Início real da entrevista (relógio de parede): o tempo não depende de o setInterval rodar. */
+  const startedAt = useRef<number | null>(null);
   // Exagero: a nota final dá um "pulo" a cada ajuste na rubrica
   const scoreRef = useBounceOnChange<HTMLSpanElement>(totalScore(scores));
 
@@ -63,24 +67,51 @@ function Room({ pool }: { pool: PoolItem[] }) {
       const candidates = pool.filter((p) => p.difficulty === d).sort(() => Math.random() - 0.5);
       picked.push(...candidates.slice(0, config.mix[d]));
     }
+    // Sem problemas (URL editada à mão, banco de problemas menor que o pedido) não há entrevista para montar.
+    if (picked.length === 0) {
+      setLoadFailed(true);
+      return;
+    }
+    let cancelled = false;
     Promise.all(
       picked.map((p) =>
         fetch(`/api/problems/${p.course}/${p.slug}`)
-          .then((r) => r.json())
-          .then((d) => ({
-            ...p,
-            statementHtml: d.statementHtml as string,
-            statementHtmlNoHints: d.statementHtmlNoHints as string,
-            problem: d.problem as ProblemSpec,
-          })),
+          .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+          .then((d) => {
+            if (!d?.problem) throw new Error("problema sem enunciado");
+            return {
+              ...p,
+              statementHtml: d.statementHtml as string,
+              statementHtmlNoHints: d.statementHtmlNoHints as string,
+              problem: d.problem as ProblemSpec,
+            };
+          }),
       ),
-    ).then(setProblems);
+    ).then(
+      (loaded) => !cancelled && setProblems(loaded),
+      () => !cancelled && setLoadFailed(true),
+    );
+    return () => {
+      cancelled = true;
+    };
   }, [config, pool]);
 
+  // O tempo vem do relógio de parede: em aba em segundo plano o navegador espaça o setInterval (até 1×/min),
+  // e somar +1 por tique fazia o cronômetro atrasar (docs/maquinas-de-estado.md, B4).
+  const tick = () => {
+    if (startedAt.current !== null) setElapsed(Math.floor((Date.now() - startedAt.current) / 1000));
+  };
   useEffect(() => {
     if (phase !== "running" || !problems) return;
-    const t = setInterval(() => setElapsed((e) => e + 1), 1000);
-    return () => clearInterval(t);
+    startedAt.current ??= Date.now();
+    const update = () => setElapsed(Math.floor((Date.now() - startedAt.current!) / 1000));
+    update();
+    const t = setInterval(update, 1000);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", update);
+    };
   }, [phase, problems]);
 
   // Problema resolvido (todos os testes passaram) → marca na sessão
@@ -101,6 +132,14 @@ function Room({ pool }: { pool: PoolItem[] }) {
       </main>
     );
   }
+  if (loadFailed) {
+    return (
+      <main className="mx-auto max-w-xl px-4 py-16 text-center">
+        <p role="alert">Não foi possível montar a entrevista. Confira a conexão (ou se a sessão expirou) e tente de novo.</p>
+        <Link href="/interview" className="mt-3 inline-block text-accent-text underline">Voltar</Link>
+      </main>
+    );
+  }
   // Doherty: feedback imediato enquanto os enunciados chegam
   if (!problems) return <main className="cf-busy px-4 py-16 text-center text-fg-muted" aria-busy="true">Sorteando problemas…</main>;
 
@@ -114,11 +153,13 @@ function Room({ pool }: { pool: PoolItem[] }) {
   async function save() {
     if (saving) return;
     setSaving(true);
+    setSaveFailed(false);
     try {
       await saveRequest();
       setPhase("saved");
     } catch {
-      /* falha de rede: mantém o formulário para tentar de novo */
+      // Mantém o formulário para tentar de novo (o mesmo id: o reenvio não duplica) e avisa.
+      setSaveFailed(true);
     } finally {
       setSaving(false);
     }
@@ -213,6 +254,9 @@ function Room({ pool }: { pool: PoolItem[] }) {
             </button>
           )}
         </div>
+        {saveFailed && (
+          <p role="alert" className="cf-shake mt-3 text-sm text-danger">Não foi possível salvar. Confira a conexão e tente de novo.</p>
+        )}
       </main>
     );
   }
@@ -234,7 +278,11 @@ function Room({ pool }: { pool: PoolItem[] }) {
             </button>
           ))}
         </nav>
-        <button type="button" onClick={() => { if (confirm("Encerrar a entrevista e ir para a avaliação?")) setPhase("review"); }}
+        <button type="button" onClick={() => {
+            if (!confirm("Encerrar a entrevista e ir para a avaliação?")) return;
+            tick(); // fecha o tempo no instante do clique, não no último tique
+            setPhase("review");
+          }}
           className="min-h-9 rounded-md bg-danger px-3 py-1.5 text-sm font-medium text-fg-on-accent">
           Encerrar
         </button>

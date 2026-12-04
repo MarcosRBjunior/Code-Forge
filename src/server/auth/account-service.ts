@@ -1,4 +1,4 @@
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { passwordResetTokens, pendingRegistrations, rateLimits, sessions, users } from "@/server/db/schema/auth";
 import {
   activityDays,
@@ -66,11 +66,20 @@ export class AccountService {
     if (input.newPassword === input.currentPassword) throw Errors.unprocessable("A nova senha precisa ser diferente da atual.");
 
     const passwordHash = await hashPassword(input.newPassword);
-    await db.transaction(async (tx) => {
-      await tx.update(users).set({ passwordHash }).where(eq(users.id, user.id));
+    const changed = await db.transaction(async (tx) => {
+      // Compare-and-set: só troca se a senha ainda for a que foi conferida. Uma redefinição (ou outra troca) que
+      // terminou no meio do caminho não é sobrescrita por quem conhecia a senha antiga (docs/maquinas-de-estado.md, B2).
+      const [row] = await tx
+        .update(users)
+        .set({ passwordHash })
+        .where(and(eq(users.id, user.id), eq(users.passwordHash, user.passwordHash)))
+        .returning({ id: users.id });
+      if (!row) return false;
       await sessions.revokeOthersForUser(user.id, actor.sessionId, tx);
       await tx.delete(passwordResetTokens).where(eq(passwordResetTokens.userId, user.id));
+      return true;
     });
+    if (!changed) throw Errors.wrongPassword();
 
     // Aviso ao dono, depois da resposta; falha no envio só vai para o log.
     const { mailer, logger, appUrl, defer } = this.deps;
@@ -98,6 +107,14 @@ export class AccountService {
     const user = await this.verifiedUser(actor.userId, input.password, RATE_LIMITS.deleteAccountUser);
 
     await db.transaction(async (tx) => {
+      // Trava a conta e confere que a senha ainda é a verificada (mesma regra da troca de senha). Lançar aqui
+      // desfaz a transação inteira antes de apagar qualquer coisa.
+      const [locked] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.id, user.id), eq(users.passwordHash, user.passwordHash)))
+        .for("update");
+      if (!locked) throw Errors.wrongPassword();
       for (const table of STUDY_TABLES) await tx.delete(table).where(eq(table.userId, user.id));
       await tx.delete(sessions).where(eq(sessions.userId, user.id));
       await tx.delete(passwordResetTokens).where(eq(passwordResetTokens.userId, user.id));

@@ -39,6 +39,8 @@ import {
 import { answerCard, getReview, suspendCard, type ReviewChapter } from "../src/server/study/reviews.ts";
 import { listInterviews, saveInterview, type InterviewInput } from "../src/server/study/interviews.ts";
 import { AppError } from "../src/server/errors.ts";
+import { MAX_INTERVIEW_DURATION_S, SaveInterviewInput } from "../src/contracts/api.ts";
+import { enqueueWrite } from "../src/lib/serial.ts";
 
 // ---------------------------------------------------------------------------
 // Montagem
@@ -73,6 +75,9 @@ const hl = (key = "dsa/arrays") => ({
   endOffset: 5,
   quote: "array",
 });
+
+/** Versão de um cartão nunca respondido. */
+const FRESH = { reps: 0, lapses: 0 };
 
 const interview = (): InterviewInput => ({
   id: randomUUID(),
@@ -308,7 +313,7 @@ describe("revisão espaçada", () => {
     // Vence hoje para poder responder.
     await db.update(reviewCards).set({ due: "2000-01-01" });
 
-    await answerCard(db, ana, "problem:dsa/two-sum", 4);
+    await answerCard(db, ana, "problem:dsa/two-sum", 4, FRESH);
     const rows = await db.select().from(reviewCards).orderBy(reviewCards.userId);
     assert.equal(rows.length, 2);
     const a = rows.find((r) => r.userId === ana)!;
@@ -328,12 +333,60 @@ describe("revisão espaçada", () => {
     const b = await getReview(db, bia, CHAPTERS);
     assert.deepEqual(b.queue, []);
     assert.equal(b.counts.total, 0);
-    await rejectsWith(answerCard(db, bia, `highlight:${h.id}`, 1), "NOT_FOUND", 404);
+    await rejectsWith(answerCard(db, bia, `highlight:${h.id}`, 1, FRESH), "NOT_FOUND", 404);
     await rejectsWith(suspendCard(db, bia, "problem:dsa/two-sum", true), "NOT_FOUND", 404);
 
     const a = await getReview(db, ana, CHAPTERS);
     assert.equal(a.queue.length, 2);
     assert.ok(a.queue.every((c) => c.state.reps === 0));
+  });
+
+  /** Cartão de problema de Ana, vencido e nunca respondido (versão reps=0, lapses=0). */
+  async function dueCard() {
+    const t = await setup();
+    await upsertProgress(t.db, t.ana, { key: "dsa/two-sum", completed: true });
+    await getReview(t.db, t.ana, CHAPTERS);
+    await t.db.update(reviewCards).set({ due: "2000-01-01" });
+    const card = async () => (await t.db.select().from(reviewCards).where(eq(reviewCards.userId, t.ana)))[0];
+    return { ...t, id: "problem:dsa/two-sum", card };
+  }
+
+  test("B3: reenvio da mesma resposta (rede, clique duplo) → 409 e o agendamento não anda duas vezes", async () => {
+    const t = await dueCard();
+    assert.equal((await answerCard(t.db, t.ana, t.id, 3, FRESH)).intervalDays, 1);
+    await rejectsWith(answerCard(t.db, t.ana, t.id, 3, FRESH), "CONFLICT", 409);
+    const c = await t.card();
+    assert.equal(c.reps, 1);
+    assert.equal(c.intervalDays, 1, "sem o 409 o reenvio levaria o intervalo de 1 para 6 dias");
+  });
+
+  test("B3: aba antiga respondendo um cartão já respondido em outra aba → 409, vale a primeira resposta", async () => {
+    const t = await dueCard();
+    await answerCard(t.db, t.ana, t.id, 3, FRESH); // aba A: "Bom"
+    await rejectsWith(answerCard(t.db, t.ana, t.id, 4, FRESH), "CONFLICT", 409); // aba B ainda mostra a versão 0
+    const c = await t.card();
+    assert.equal(c.intervalDays, 1);
+    assert.equal(c.ease, 2.5);
+  });
+
+  test("B3: errar devolve o cartão para hoje; só a versão nova responde de novo (sem lapso duplicado)", async () => {
+    const t = await dueCard();
+    assert.equal((await answerCard(t.db, t.ana, t.id, 1, FRESH)).intervalDays, 0);
+    await rejectsWith(answerCard(t.db, t.ana, t.id, 1, FRESH), "CONFLICT", 409); // reenvio do "Errei"
+    assert.equal((await t.card()).lapses, 1);
+    await answerCard(t.db, t.ana, t.id, 3, { reps: 0, lapses: 1 }); // o cliente reenfileira com schedule(state, 1)
+    const c = await t.card();
+    assert.deepEqual([c.reps, c.lapses, c.intervalDays], [1, 1, 1]);
+  });
+
+  test("B3: cartão suspenso ou que ainda não venceu não aceita resposta", async () => {
+    const t = await dueCard();
+    await suspendCard(t.db, t.ana, t.id, true);
+    await rejectsWith(answerCard(t.db, t.ana, t.id, 3, FRESH), "CONFLICT", 409);
+    await suspendCard(t.db, t.ana, t.id, false);
+    await t.db.update(reviewCards).set({ due: "2999-01-01" });
+    await rejectsWith(answerCard(t.db, t.ana, t.id, 3, FRESH), "CONFLICT", 409);
+    assert.equal((await t.card()).reps, 0);
   });
 
   test("a sincronização de B não apaga os cartões de A como órfãos", async () => {
@@ -353,6 +406,33 @@ describe("entrevistas simuladas", () => {
     await saveInterview(db, bia, { ...i, total: 99 });
     assert.equal((await listInterviews(db, ana))[0].total, 50);
     assert.deepEqual(await listInterviews(db, bia), []);
+  });
+
+  const payload = (over: Record<string, unknown> = {}) => ({
+    id: randomUUID(),
+    config: { style: "standard", level: "mid", noRun: false, mix: { easy: 1, medium: 0, hard: 0 } },
+    problems: [],
+    scores: { understanding: 1, approach: 1, implementation: 1, testing: 1, complexity: 1, communication: 1 },
+    notes: "",
+    durationS: 600,
+    ...over,
+  });
+
+  test("B4: o total gravado sai sempre dos scores, nunca do cliente", async () => {
+    const { db, ana } = await setup();
+    const forged = SaveInterviewInput.parse(payload({ total: 100 }));
+    assert.equal(forged.total, 0, "scores todos 1 = 0/100, mesmo com total 100 no corpo");
+    const best = { understanding: 4, approach: 4, implementation: 4, testing: 4, complexity: 4, communication: 4 };
+    assert.equal(SaveInterviewInput.parse(payload({ scores: best })).total, 100);
+    assert.equal(SaveInterviewInput.parse(payload()).total, 0, "cliente que não manda total também grava");
+    await saveInterview(db, ana, forged);
+    assert.equal((await listInterviews(db, ana))[0].total, 0);
+  });
+
+  test("B4: entrevista mais longa que 4 h ainda salva (duração cortada no teto, não recusada)", () => {
+    const parsed = SaveInterviewInput.parse(payload({ durationS: 5 * 3600 }));
+    assert.equal(parsed.durationS, MAX_INTERVIEW_DURATION_S);
+    assert.equal(SaveInterviewInput.safeParse(payload({ durationS: -1 })).success, false);
   });
 });
 
@@ -374,5 +454,32 @@ describe("conta apagada", () => {
       assert.ok((await count(client, `SELECT count(*)::int AS n FROM ${t} WHERE user_id = '${bia}'`)) > 0, t);
     }
     assert.equal((await db.select().from(highlights)).length, 1);
+  });
+});
+
+describe("cliente: escritas em série por chave", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  test("B5: marcar e desmarcar em sequência grava na ordem dos cliques, mesmo com o 1º PUT mais lento", async () => {
+    const server: boolean[] = [];
+    const put = (completed: boolean, latencyMs: number) => async () => {
+      await sleep(latencyMs);
+      server.push(completed);
+    };
+    await Promise.all([enqueueWrite("progress:dsa/x", put(true, 40)), enqueueWrite("progress:dsa/x", put(false, 0))]);
+    assert.deepEqual(server, [true, false], "o último clique (desmarcar) é o último a chegar");
+  });
+
+  test("B5: um PUT que falha não trava a fila; chaves diferentes não esperam umas pelas outras", async () => {
+    const order: string[] = [];
+    const failed = enqueueWrite("star:a", async () => {
+      await sleep(30);
+      throw new Error("rede");
+    });
+    const next = enqueueWrite("star:a", async () => void order.push("a2"));
+    const other = enqueueWrite("star:b", async () => void order.push("b"));
+    await assert.rejects(failed, /rede/);
+    await Promise.all([next, other]);
+    assert.deepEqual(order, ["b", "a2"]);
   });
 });
