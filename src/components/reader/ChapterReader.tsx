@@ -9,6 +9,7 @@ import { NotesPanel, type HighlightRow, type NoteRow } from "./NotesPanel";
 import { TutorPanel } from "./TutorPanel";
 import { BookModeButton } from "./BookModeButton";
 import { replayAnimation, useBounceOnChange, useDelayedFlag } from "@/lib/motion";
+import { enqueueWrite } from "@/lib/serial";
 
 interface ChapterState {
   progress: { percentRead: number; lastBlockId: string | null; completed: boolean } | null;
@@ -235,7 +236,10 @@ export function ChapterReader({
       s ? { ...s, progress: { percentRead: completed ? 100 : (s.progress?.percentRead ?? 0), lastBlockId: s.progress?.lastBlockId ?? null, completed } } : s,
     );
     window.dispatchEvent(new CustomEvent<ProgressEventDetail>(PROGRESS_EVENT, { detail: { key: chapterKey, completed } }));
-    await send("/api/progress", "PUT", { key: chapterKey, completed }).catch(() => setError("Não foi possível salvar o progresso."));
+    // Em série com os outros PUTs de conclusão deste capítulo: o último clique é o último gravado.
+    await enqueueWrite(`progress:${chapterKey}`, () => send("/api/progress", "PUT", { key: chapterKey, completed })).catch(() =>
+      setError("Não foi possível salvar o progresso."),
+    );
   }, [state, chapterKey]);
 
   // Problemas resolvidos marcam o capítulo como concluído (evento disparado pelo ProblemWorkspace).
@@ -253,7 +257,7 @@ export function ChapterReader({
     const starred = !state?.starred;
     if (starred) replayAnimation(starRef.current, "cf-bounce");
     setState((s) => (s ? { ...s, starred } : s));
-    await send("/api/stars", starred ? "PUT" : "DELETE", { key: chapterKey }).catch(() => {});
+    await enqueueWrite(`star:${chapterKey}`, () => send("/api/stars", starred ? "PUT" : "DELETE", { key: chapterKey })).catch(() => {});
   }, [state, chapterKey]);
 
   // Jakob: Esc fecha a barra de destaque e o painel lateral; o foco volta para quem abriu o painel
