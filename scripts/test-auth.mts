@@ -1123,6 +1123,113 @@ describe("conta", () => {
     for (const p of ["/privacidade", "/login", "/register", "/api/auth/login"]) assert.equal(protegida(p), false, p);
     for (const p of ["/account", "/api/account", "/api/account/password", "/dashboard"]) assert.equal(protegida(p), true, p);
   });
+
+  // -------------------------------------------------------------------------
+  // Corridas entre senha e sessão (docs/maquinas-de-estado.md, B1/B2). O PGlite tem uma conexão só, então a
+  // corrida é reproduzida intercalando a operação concorrente no ponto exato do fluxo em que ela cabia.
+  // -------------------------------------------------------------------------
+
+  /** Banco que roda `before` uma vez, logo antes da próxima transação aberta pelo service. */
+  const raceBeforeTransaction = (db: AuthDb, before: () => Promise<unknown>): AuthDb => {
+    let pending = true;
+    return new Proxy(db, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop) as unknown;
+        if (prop === "transaction") {
+          return async (...args: Parameters<AuthDb["transaction"]>) => {
+            if (pending) {
+              pending = false;
+              await before();
+            }
+            return target.transaction(...args);
+          };
+        }
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+
+  const resetToken = async (t: Awaited<ReturnType<typeof accountSetup>>) => {
+    await t.reset.requestReset({ email: "ana@exemplo.com" }, { ip: IP });
+    await t.flush();
+    return t.tokenFromMail();
+  };
+
+  test("B1: login que conferiu a senha antiga não abre sessão se a redefinição terminar antes de gravá-la", async () => {
+    const t = await accountSetup();
+    const { user } = await t.register();
+    const token = await resetToken(t);
+
+    // A redefinição termina entre o argon2 do login (senha antiga confere) e a gravação da sessão.
+    class RacingSessions extends SessionService {
+      override async create(...args: Parameters<SessionService["create"]>) {
+        await t.reset.resetPassword({ token, password: "redefinida1" });
+        return super.create(...args);
+      }
+    }
+    const racing = new AuthService({ db: t.db, sessions: new RacingSessions(t.db, t.clock), rateLimiter: t.rateLimiter });
+
+    await rejectsWith(racing.login({ email: "ana@exemplo.com", password: PASSWORD }, { ip: IP }), "INVALID_CREDENTIALS", 401);
+    const left = await t.db.select().from(sessionsTable).where(eq(sessionsTable.userId, user.id));
+    assert.equal(left.length, 0, "nenhuma sessão aberta com a senha antiga sobrevive à redefinição");
+    assert.ok(await t.login("ana@exemplo.com", "redefinida1"));
+  });
+
+  test("B1: login concorrente com a exclusão da conta → 401, não erro de FK", async () => {
+    const t = await accountSetup();
+    const { session } = await t.register();
+    const owner = await t.actor(session.token);
+    class RacingSessions extends SessionService {
+      override async create(...args: Parameters<SessionService["create"]>) {
+        await t.account.deleteAccount(owner, { password: PASSWORD });
+        return super.create(...args);
+      }
+    }
+    const racing = new AuthService({ db: t.db, sessions: new RacingSessions(t.db, t.clock), rateLimiter: t.rateLimiter });
+    await rejectsWith(racing.login({ email: "ana@exemplo.com", password: PASSWORD }, { ip: IP }), "INVALID_CREDENTIALS", 401);
+    assert.equal((await t.db.select().from(sessionsTable)).length, 0);
+  });
+
+  test("B2: troca de senha que conferiu a senha antiga não sobrescreve a redefinição concluída no meio", async () => {
+    const t = await accountSetup();
+    const { session } = await t.register();
+    const actor = await t.actor(session.token);
+    const token = await resetToken(t);
+    const racing = new AccountService({
+      db: raceBeforeTransaction(t.db, () => t.reset.resetPassword({ token, password: "redefinida1" })),
+      sessions: t.sessions,
+      rateLimiter: t.rateLimiter,
+      mailer: t.mailer,
+      logger: t.logger,
+      appUrl: ORIGIN,
+      defer: t.defer,
+      clock: t.clock,
+    });
+
+    await rejectsWith(racing.changePassword(actor, { currentPassword: PASSWORD, newPassword: NEW_PASSWORD }), "WRONG_PASSWORD", 400);
+    assert.ok(await t.login("ana@exemplo.com", "redefinida1"), "vale a senha da redefinição");
+    await rejectsWith(t.auth.login({ email: "ana@exemplo.com", password: NEW_PASSWORD }, { ip: IP }), "INVALID_CREDENTIALS", 401);
+  });
+
+  test("B2: exclusão com a senha antiga não apaga a conta se a senha mudou no meio", async () => {
+    const t = await accountSetup();
+    const { user, session } = await t.register();
+    const actor = await t.actor(session.token);
+    const other = await t.actor(await t.login());
+    const racing = new AccountService({
+      db: raceBeforeTransaction(t.db, () => t.account.changePassword(other, { currentPassword: PASSWORD, newPassword: NEW_PASSWORD })),
+      sessions: t.sessions,
+      rateLimiter: t.rateLimiter,
+      mailer: t.mailer,
+      logger: t.logger,
+      appUrl: ORIGIN,
+      defer: t.defer,
+      clock: t.clock,
+    });
+
+    await rejectsWith(racing.deleteAccount(actor, { password: PASSWORD }), "WRONG_PASSWORD", 400);
+    assert.equal((await t.db.select().from(users).where(eq(users.id, user.id))).length, 1, "a conta continua");
+  });
 });
 
 // ---------------------------------------------------------------------------

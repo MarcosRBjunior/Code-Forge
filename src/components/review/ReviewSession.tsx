@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { previewLabels, RATING_LABELS, schedule, type Rating } from "@/lib/srs";
 import type { ReviewCounts, ReviewItem } from "@/server/study/reviews";
 import { useBounceOnChange, useDelayedFlag } from "@/lib/motion";
@@ -45,28 +45,41 @@ export function ReviewSession() {
   const current = queue?.[0];
   const previews = useMemo(() => (current ? previewLabels(current.state) : null), [current]);
 
+  // Guarda síncrona: duas teclas antes do re-render veriam busy=false no closure.
+  const inFlight = useRef(false);
+
   const answer = useCallback(
     async (rating: Rating) => {
-      if (!current || busy) return;
+      if (!current || busy || inFlight.current) return;
+      inFlight.current = true;
       setBusy(true);
       try {
         const res = await fetch("/api/reviews/answer", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id: current.id, rating }),
+          // A versão que está na tela: o servidor recusa (409) se o cartão já foi respondido nela.
+          body: JSON.stringify({ id: current.id, rating, expected: { reps: current.state.reps, lapses: current.state.lapses } }),
         });
+        if (res.status === 409) {
+          // Já respondido (outra aba, reenvio) ou saiu da fila: só segue para o próximo, sem contar de novo.
+          setQueue((q) => q?.filter((c) => c.id !== current.id) ?? q);
+          setRevealed(false);
+          return;
+        }
         if (!res.ok) throw new Error();
         setReviewed((r) => ({ ...r, [rating]: r[rating] + 1 }));
         // Errou: o cartão volta ao fim da fila, já com o estado novo, para ser revisto hoje.
+        // Pelo id, não pela cabeça da fila: a fila pode ter mudado enquanto a resposta viajava.
         setQueue((q) => {
           if (!q) return q;
-          const [head, ...rest] = q;
-          return rating === 1 ? [...rest, { ...head, state: schedule(head.state, 1) }] : rest;
+          const rest = q.filter((c) => c.id !== current.id);
+          return rating === 1 ? [...rest, { ...current, state: schedule(current.state, 1) }] : rest;
         });
         setRevealed(false);
       } catch {
         setError(true);
       } finally {
+        inFlight.current = false;
         setBusy(false);
       }
     },
@@ -74,7 +87,8 @@ export function ReviewSession() {
   );
 
   const suspend = useCallback(async () => {
-    if (!current || busy) return;
+    if (!current || busy || inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     try {
       const res = await fetch("/api/reviews/suspend", {
@@ -83,11 +97,12 @@ export function ReviewSession() {
         body: JSON.stringify({ id: current.id, suspended: true }),
       });
       if (!res.ok) throw new Error();
-      setQueue((q) => q?.slice(1) ?? q);
+      setQueue((q) => q?.filter((c) => c.id !== current.id) ?? q);
       setRevealed(false);
     } catch {
       setError(true);
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   }, [current, busy]);

@@ -156,18 +156,48 @@ export async function getReview(
   return { today: now, queue, counts: { due: queue.length, newAvailable, total, next7Days } };
 }
 
-/** Registra a nota de um cartão do usuário e agenda a próxima revisão. */
-export async function answerCard(db: StudyDb, userId: string, id: string, rating: Rating) {
+/**
+ * Versão do cartão que o cliente estava mostrando. Toda resposta muda o par: errar zera reps e soma um lapso;
+ * qualquer outra nota soma uma rep sem mexer nos lapsos. Então (reps, lapses) nunca se repete e serve de versão.
+ */
+export interface CardVersion {
+  reps: number;
+  lapses: number;
+}
+
+const staleAnswer = () => Errors.conflict("Este cartão já foi respondido ou saiu da fila de hoje.");
+
+/**
+ * Registra a nota de um cartão do usuário e agenda a próxima revisão.
+ *
+ * Só vale para um cartão que está na fila (não suspenso, vencido até hoje) e na versão que o cliente viu.
+ * Reenvio da mesma resposta (rede, clique duplo), resposta de uma aba antiga ou de cartão suspenso → 409, sem
+ * aplicar o agendamento duas vezes (docs/maquinas-de-estado.md, B3). A troca é um compare-and-set no UPDATE.
+ */
+export async function answerCard(db: StudyDb, userId: string, id: string, rating: Rating, expected: CardVersion) {
   const [card] = await db.select().from(reviewCards).where(and(mine(userId), eq(reviewCards.id, id)));
   if (!card) throw Errors.notFound("Cartão não encontrado.");
 
-  const next = schedule({ ease: card.ease, intervalDays: card.intervalDays, reps: card.reps, lapses: card.lapses }, rating);
   const now = today();
+  const inQueue = !card.suspended && card.due <= now;
+  if (!inQueue || card.reps !== expected.reps || card.lapses !== expected.lapses) throw staleAnswer();
+
+  const next = schedule({ ease: card.ease, intervalDays: card.intervalDays, reps: card.reps, lapses: card.lapses }, rating);
   const due = addDays(now, next.intervalDays);
-  await db
+  const updated = await db
     .update(reviewCards)
     .set({ ...next, due, lastReviewed: now, firstReviewed: card.firstReviewed ?? now })
-    .where(and(mine(userId), eq(reviewCards.id, id)));
+    .where(
+      and(
+        mine(userId),
+        eq(reviewCards.id, id),
+        eq(reviewCards.reps, card.reps),
+        eq(reviewCards.lapses, card.lapses),
+        eq(reviewCards.suspended, false),
+      ),
+    )
+    .returning({ id: reviewCards.id });
+  if (!updated.length) throw staleAnswer(); // outra resposta ganhou a corrida entre o SELECT e o UPDATE
   await recordActivity(db, userId);
   return { id, due, intervalDays: next.intervalDays };
 }

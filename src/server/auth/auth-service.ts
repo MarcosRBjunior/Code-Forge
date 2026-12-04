@@ -48,7 +48,9 @@ export class AuthService {
     const ok = await verifyPassword(user?.passwordHash ?? DUMMY_PASSWORD_HASH, input.password);
     if (!user || !ok) throw Errors.invalidCredentials();
 
-    const session = await sessions.create(user.id);
+    // A senha mudou entre a conferência e a sessão (redefinição/troca concorrente): a digitada já não vale.
+    const session = await sessions.create(user.id, user.passwordHash);
+    if (!session) throw Errors.invalidCredentials();
     return { user: toPublicUser(user), session };
   }
 
