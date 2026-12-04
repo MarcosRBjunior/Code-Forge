@@ -106,7 +106,9 @@ export class RegistrationService {
           .returning();
         // Os outros pedidos para o mesmo e-mail perdem o sentido.
         await tx.delete(pendingRegistrations).where(eq(pendingRegistrations.email, pending.email));
-        const session = await sessions.create(user.id, tx);
+        // A conta acabou de nascer nesta transação: ninguém mais trocou a senha dela.
+        const session = await sessions.create(user.id, user.passwordHash, tx);
+        if (!session) throw new Error("verifyEmail: conta recém-criada sem sessão");
         return { user: toPublicUser(user), session };
       });
     } catch (err) {

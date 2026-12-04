@@ -6,6 +6,7 @@ import { getSandbox, isRemote, type Compare, type Language, type RunOutcome, typ
 import { allStarters, isLang, LANG_LABEL, type ProblemShape } from "@/lib/langs";
 import { PROGRESS_EVENT, type ProgressEventDetail } from "@/lib/events";
 import { replayAnimation } from "@/lib/motion";
+import { enqueueWrite } from "@/lib/serial";
 
 const Editor = dynamic(() => import("@monaco-editor/react").then((m) => m.default), {
   ssr: false,
@@ -126,11 +127,14 @@ export function ProblemWorkspace({
       setActiveCase(firstFail === -1 ? 0 : firstFail);
       if (firstFail === -1) {
         window.dispatchEvent(new CustomEvent<ProgressEventDetail>(PROGRESS_EVENT, { detail: { key: chapterKey, completed: true } }));
-        fetch("/api/progress", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ key: chapterKey, completed: true }),
-        }).catch(() => {});
+        // Mesma fila do botão "concluído" do leitor: não ultrapassa (nem é ultrapassado por) um clique dele.
+        enqueueWrite(`progress:${chapterKey}`, () =>
+          fetch("/api/progress", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ key: chapterKey, completed: true }),
+          }),
+        ).catch(() => {});
       }
     }
   }, [code, language, problem, chapterKey]);
